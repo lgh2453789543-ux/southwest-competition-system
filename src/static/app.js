@@ -50,6 +50,18 @@ function scoreText(value) {
   return value == null ? "—" : Number(value).toFixed(2).replace(/\.00$/, "");
 }
 
+async function readCsvFileText(file) {
+  const bytes = await file.arrayBuffer();
+  for (const encoding of ["utf-8", "gb18030"]) {
+    try {
+      return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+    } catch (error) {
+      // Try the next supported CSV encoding.
+    }
+  }
+  throw new Error("无法识别CSV编码，请使用UTF-8或GBK格式保存后重试");
+}
+
 async function api(path, options) {
   const init = options || {};
   const headers = new Headers(init.headers || {});
@@ -334,7 +346,15 @@ function phaseControls(state) {
     }
   }
   if (state.status === "pending_settlement") buttons += '<button class="button button-amber" data-action="settle">确认结算</button>';
-  if (state.status === "settled" && state.current_phase < 5) buttons += '<button class="button button-primary" data-action="advance">进入下一环节</button>';
+  if (state.current_phase <= 4) {
+    const eliminationReady = state.status === "settled" && !currentState.elimination_announced;
+    const eliminationLabel = currentState.elimination_announced ? "已标记淘汰" : "淘汰队伍";
+    buttons += '<button class="button button-secondary" data-action="eliminate"' +
+      (eliminationReady ? "" : " disabled") + ">" + eliminationLabel + "</button>";
+    const advanceReady = state.status === "settled" && currentState.elimination_announced;
+    buttons += '<button class="button button-primary" data-action="advance"' +
+      (advanceReady ? "" : " disabled") + ">开始下一环节</button>";
+  }
   return buttons;
 }
 
@@ -376,8 +396,12 @@ function renderQuickOperations(state) {
       : "队伍答题结束后，点击「答题结束，开放评分」。";
     html += '<div class="operation-box"><h3>当前上场 · ' + escapeHtml(team.name) + '</h3><p>' + detail + '</p></div>';
   }
-  if (state.current_phase <= 4 && ["running", "pending_settlement"].includes(state.status)) {
-    html += '<div class="operation-box"><h3>修正当前环节分数</h3><p>使用正数加分、负数扣分；填写原因后会保留操作记录。</p><form id="adjust-form" class="inline-form"><div class="field"><label>队伍</label><select id="adjust-team" class="select" required></select></div><div class="field"><label>分数变化</label><input id="adjust-value" class="input" type="number" step="0.01" required placeholder="例如 +1 或 -1"></div><div class="field full"><label>修正原因</label><input id="adjust-note" class="input" maxlength="300" required></div><button class="button button-secondary" type="submit">保存修正</button></form></div>';
+  if (state.current_phase <= 5 && ["running", "pending_settlement", "settled"].includes(state.status)) {
+    const adjustTitle = state.current_phase === 5 ? "修正第五环节评委平均分" : "修正当前环节分数";
+    const adjustHint = state.current_phase === 5
+      ? "对去掉6个最高分和6个最低分后的18人平均分作加减调整；原始评委评分保留。"
+      : "使用正数加分、负数扣分；填写原因后会保留操作记录。";
+    html += '<div class="operation-box"><h3>' + adjustTitle + '</h3><p>' + adjustHint + '</p><form id="adjust-form" class="inline-form"><div class="field"><label>队伍</label><select id="adjust-team" class="select" required></select></div><div class="field"><label>分数变化</label><input id="adjust-value" class="input" type="number" step="0.01" required placeholder="例如 +1 或 -1"></div><div class="field full"><label>修正原因</label><input id="adjust-note" class="input" maxlength="300" required></div><button class="button button-secondary" type="submit">保存修正</button></form></div>';
   }
   if (state.current_phase >= 2 && state.current_phase <= 5 && ["running", "pending_settlement", "settled"].includes(state.status)) {
     const groupOptions = Array.from({ length: state.group_count }, function (_, index) {
@@ -398,6 +422,7 @@ function bindPhaseControls() {
     button.addEventListener("click", async function () {
       const action = button.dataset.action;
       try {
+        let successMessage = "操作已提交";
         if (action === "start") await api("/api/phase/start", { method: "POST" });
         if (action === "judge-open") await api("/api/judge/open", {
           method: "POST",
@@ -405,7 +430,14 @@ function bindPhaseControls() {
         });
         if (action === "complete-group") await api("/api/phase/complete-group", { method: "POST" });
         if (action === "settle") await api("/api/phase/settle", { method: "POST" });
-        if (action === "advance") await api("/api/phase/advance", { method: "POST" });
+        if (action === "eliminate") {
+          const result = await api("/api/phase/eliminate", { method: "POST" });
+          successMessage = "已在投屏标记 " + result.eliminated_count + " 支队伍淘汰";
+        }
+        if (action === "advance") {
+          await api("/api/phase/advance", { method: "POST" });
+          successMessage = "已开始下一环节";
+        }
         if (action === "buzzer-start") await api("/api/buzzer/start", { method: "POST", body: JSON.stringify({ seconds: 3 }) });
         if (action === "buzz-correct") await api("/api/buzzer/result", { method: "POST", body: JSON.stringify({ correct: true }) });
         if (action === "buzz-wrong") await api("/api/buzzer/result", { method: "POST", body: JSON.stringify({ correct: false }) });
@@ -430,7 +462,7 @@ function bindPhaseControls() {
         }
         if (action === "draw") await api("/api/questions/draw", { method: "POST" });
         await refreshState();
-        showToast("操作已提交", "success");
+        showToast(successMessage, "success");
       } catch (error) {
         showToast(error.message, "error");
       }
@@ -474,7 +506,7 @@ function bindScoreForms() {
       try {
         const result = await api("/api/scores/phase1/import", {
           method: "POST",
-          body: JSON.stringify({ csv: await file.text() })
+          body: JSON.stringify({ csv: await readCsvFileText(file) })
         });
         await refreshState();
         showToast("已导入 " + result.imported + " 名选手成绩", "success");
@@ -499,7 +531,7 @@ function bindScoreForms() {
           body: JSON.stringify({
             phase: isThree ? 3 : 4,
             team_id: Number(document.getElementById("score-team").value),
-            value: isThree ? (unanswered ? 0 : correct ? tier : -tier) : tier,
+            value: isThree ? (correct ? tier : -tier) : tier,
             kind: isThree ? "answer" : "score",
             note: isThree ? (unanswered ? "第三环节未作答" : "第三环节档位判分") : "复活赛计分"
           })
@@ -710,7 +742,7 @@ async function renderTeams() {
       event.preventDefault();
       const file = document.getElementById("roster-file").files[0];
       if (!file) return;
-      const text = await file.text();
+      const text = await readCsvFileText(file);
       const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(function (line) { return line.trim(); });
       const header = lines.shift().split(",").map(function (cell) { return cell.trim().toLowerCase(); });
       const columnNames = {
@@ -887,6 +919,11 @@ function renderPlayer() {
   const state = currentState.state;
   const active = currentState.active_group_ids.includes(currentUser.team_id);
   const direct = state.current_phase === 4 && (currentState.qualified_direct_ids || []).includes(currentUser.team_id);
+  const groupInfo = state.current_phase === 2 && currentState.player_group_no
+    ? "本队随机分在第 " + currentState.player_group_no + " 组；当前进行第 " + state.group_no + " 组。"
+    : state.current_phase === 3 && currentState.player_order_no
+      ? "本队抽取的上场顺序为第 " + currentState.player_order_no + " 位，分在第 " + currentState.player_group_no + " 组；当前进行第 " + state.group_no + " 组。"
+      : "";
   let action = "";
   if (state.current_phase === 2 && state.status === "running" && active) {
     action = '<div id="player-question"></div><p id="player-countdown" class="countdown-large" aria-live="polite"></p><button id="player-buzz" class="button button-primary button-wide buzz-button" type="button">抢答</button><p class="small-note">倒计时结束前点击无效；只有当前分组可以抢答。</p>';
@@ -897,7 +934,7 @@ function renderPlayer() {
   } else if (direct) {
     action = '<div class="success-box">本队已直通第五环节，等待复活赛结束。</div>';
   } else if (!active) {
-    action = '<div class="warning-box">本队不在当前上场组。页面会随裁判推进自动更新。</div>';
+    action = '<div class="warning-box">本队不在当前上场组。' + escapeHtml(groupInfo) + ' 页面会随裁判推进自动更新。</div>';
   }
   const name = team ? team.name : "未关联队伍";
   const total = team ? team.prelim_total : 0;
@@ -1013,26 +1050,73 @@ function scoreInput(id, label) {
     '</label><input id="' + id + '" name="' + id + '" type="number" min="0" max="100" step="0.1" required></div>';
 }
 
+function updateProjectionGridLayout() {
+  const grid = document.querySelector(".projection-score-grid");
+  if (!grid) return;
+  const count = grid.children.length;
+  const width = grid.clientWidth;
+  const height = grid.clientHeight;
+  if (!count || !width || !height) return;
+  const gap = parseFloat(getComputedStyle(grid).columnGap) || 8;
+  const maxByWidth = Math.max(1, Math.floor((width + gap) / (228 + gap)));
+  const preferred = count >= 24 ? 6 : count >= 17 ? 5 : count >= 9 ? 4 : Math.ceil(Math.sqrt(count));
+  const maxRows = Math.max(1, Math.floor((height + gap) / (52 + gap)));
+  const neededForHeight = Math.ceil(count / maxRows);
+  const columns = Math.max(1, Math.min(count, maxByWidth, Math.max(preferred, neededForHeight)));
+  grid.style.setProperty("--projection-columns", String(columns));
+}
+
+function bindProjectionGridLayoutEvents() {
+  if (window.__projectionGridLayoutEventsBound) return;
+  window.__projectionGridLayoutEventsBound = true;
+  window.addEventListener("resize", updateProjectionGridLayout);
+  document.addEventListener("fullscreenchange", updateProjectionGridLayout);
+}
+
+function projectionDrawMarkup(draw) {
+  if (!draw || !draw.groups || !draw.groups.length) return "";
+  const isOrder = draw.phase === 3;
+  const groupMarkup = draw.groups.map(function (group) {
+    const teams = group.teams.map(function (team, index) {
+      const label = isOrder ? "上场序号 " + String(team.order_no).padStart(2, "0")
+        : "入组顺位 " + String(team.group_position).padStart(2, "0");
+      return '<li class="projection-draw-team" style="--draw-index:' + index + '"><span>' + label +
+        '</span><strong>' + escapeHtml(team.name) + "</strong></li>";
+    }).join("");
+    return '<article class="projection-draw-group"><header><strong>第 ' + group.group_no +
+      ' 组</strong><span>' + group.teams.length + ' 队</span></header><ol>' + teams + "</ol></article>";
+  }).join("");
+  const title = isOrder ? "第三环节 · 24 队随机上场顺序" : "第二环节 · 32 队电脑随机分组";
+  const detail = isOrder ? "按抽取序号分为 3 组，每组 8 队" : "随机抽取分为 4 组，每组 8 队";
+  return '<div class="projection-draw-overlay" role="status"><section class="projection-draw-board" aria-live="polite">' +
+    '<header><span class="projection-draw-kicker">电脑随机抽取</span><h2>' + title + '</h2><p>' + detail +
+    '</p></header><div class="projection-draw-groups" style="--draw-group-count:' + draw.groups.length + '">' +
+    groupMarkup + '</div><p class="projection-draw-note">抽签结果已记录，裁判确认后开始下一环节。</p></section></div>';
+}
+
 function renderProjection() {
   const data = currentState;
   const state = data.state;
   const flowDetail = state.current_phase === 2
     ? "第 " + state.group_no + " / " + state.group_count + " 组 · 抢答第 " + Math.min(state.current_question_no, 10) + " / 10 题 · " + statusText(state.status)
     : "第 " + state.group_no + " / " + state.group_count + " 组 · " + statusText(state.status);
+  const drawMarkup = projectionDrawMarkup(data.phase_draw);
   document.getElementById("main-content").innerHTML =
     '<section class="projection-view"><header class="projection-header"><div><p class="eyebrow">SOUTHWEST REGIONAL COMPETITION</p><h1>' +
     escapeHtml(data.phase_name) + '</h1><p>' + escapeHtml(flowDetail) +
     '</p></div><div class="projection-meta"><span class="projection-score">' + data.total_teams +
-    " 支仍参赛队伍</span><span id=\"projection-countdown\" class=\"countdown-large\"></span></div></header>" +
+    " 支队伍</span><span id=\"projection-countdown\" class=\"countdown-large\"></span></div></header>" +
     '<div class="projection-progress">' + phaseStrip(state) + "</div>" +
     (data.buzz_winner ? '<div class="projection-winner"><strong>抢答成功</strong><span>' +
       escapeHtml(data.buzz_winner.team_name) + " · " + escapeHtml(data.buzz_winner.player_name) + "</span></div>" : "") +
     '<div id="projection-question" class="projection-question"></div><section class="projection-board"><header class="projection-board-header"><div><h2>实时队伍积分</h2><p>按当前成绩排序 · 淘汰队伍不显示</p></div><span>' +
     data.total_teams + " 支队伍</span></header><div class=\"projection-score-grid\">" + projectionTeamCards(data.teams, state.current_phase) +
-    '</div></section><button id="projection-fullscreen" class="projection-fullscreen" type="button" aria-label="进入全屏" aria-pressed="false" title="进入全屏">' +
+    '</div></section>' + drawMarkup + '<button id="projection-fullscreen" class="projection-fullscreen" type="button" aria-label="进入全屏" aria-pressed="false" title="进入全屏">' +
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M4 4l6 6m10-1V4h-5m5 0-6 6M4 15v5h5m-5 0 6-6m10 1v5h-5m5 0-6-6"/></svg></button></section>';
   tickCountdown("projection-countdown");
   bindProjectionFullscreen();
+  bindProjectionGridLayoutEvents();
+  window.requestAnimationFrame(updateProjectionGridLayout);
 }
 
 function projectionTeamCards(teams, phase) {
@@ -1043,15 +1127,18 @@ function projectionTeamCards(teams, phase) {
       phase === 4 ? team.phase4 : team.judge_average;
     const total = phase === 5 ? team.final_total : team.prelim_total;
     const members = (team.players || []).map(function (player) { return escapeHtml(player.name); }).join(" · ");
-    const status = team.qualification_status
-      ? '<span class="projection-team-status">' + escapeHtml(team.qualification_status) + "</span>" : "";
+    const isEliminated = Boolean(team.eliminated);
+    const statusText = isEliminated ? "淘汰" : team.qualification_status;
+    const status = statusText
+      ? '<span class="projection-team-status' + (isEliminated ? " is-eliminated" : "") + '">' + escapeHtml(statusText) + "</span>" : "";
     const scoreMarkup = phase === 1
       ? '<div class="projection-team-scores is-final"><div><span>队伍最终得分（三人平均）</span><strong' +
         (current == null ? ' class="score-pending"' : "") + ">" +
         (current == null ? "待录完三人分数" : scoreText(current)) + "</strong></div></div>"
       : '<div class="projection-team-scores"><div><span>' + currentLabel + '</span><strong>' + scoreText(current) +
         '</strong></div><div><span>' + totalLabel + '</span><strong>' + scoreText(total) + "</strong></div></div>";
-    return '<article class="projection-team-card' + (index < 3 ? " is-top-rank" : "") + '"><header class="projection-team-heading"><span class="projection-rank">' +
+    return '<article class="projection-team-card' + (index < 3 && !isEliminated ? " is-top-rank" : "") +
+      (isEliminated ? " is-eliminated" : "") + '"><header class="projection-team-heading"><span class="projection-rank">' +
       String(index + 1).padStart(2, "0") + '</span><strong title="' + escapeHtml(team.name) + '">' + escapeHtml(team.name) + "</strong>" + status +
       '</header><p class="projection-member-names" title="' + members + '">' + (members || "选手信息待导入") +
       "</p>" + scoreMarkup + "</article>";
@@ -1140,7 +1227,7 @@ function renderSystem() {
     try {
       const result = await api("/api/accounts/import-players", {
         method: "POST",
-        body: JSON.stringify({ csv: await file.text() })
+        body: JSON.stringify({ csv: await readCsvFileText(file) })
       });
       playerAccountForm.reset();
       await loadSystemData();

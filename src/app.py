@@ -1,0 +1,910 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"
+DB_PATH = DATA_DIR / "competition.sqlite3"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+APP_ENV = os.getenv("APP_ENV", "development").lower()
+SESSION_SECONDS = 12 * 60 * 60
+PHASE_NAMES = {
+    1: "第一环节 · 外部小程序答题",
+    2: "第二环节 · 分组抢答",
+    3: "第三环节 · 风险选题",
+    4: "第四环节 · 复活赛",
+    5: "第五环节 · 情景答题",
+}
+GROUP_COUNTS = {1: 1, 2: 4, 3: 3, 4: 2, 5: 12}
+ROLE_NAMES = {
+    "developer": "开发者",
+    "referee": "裁判",
+    "player": "选手",
+    "judge": "评委",
+    "projection": "投屏",
+}
+WEIGHTS = (0.4, 0.2, 0.2, 0.2)
+BUZZ_LOCK = asyncio.Lock()
+SOCKETS: set[WebSocket] = set()
+
+
+def connect() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    return con
+
+
+def password_hash(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 240_000)
+    return salt.hex() + "$" + digest.hex()
+
+
+def password_matches(password: str, encoded: str) -> bool:
+    try:
+        salt_hex, digest_hex = encoded.split("$", 1)
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), 240_000)
+        return hmac.compare_digest(digest.hex(), digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def init_db() -> None:
+    with closing(connect()) as con:
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS teams(
+                id INTEGER PRIMARY KEY, team_no INTEGER NOT NULL UNIQUE, name TEXT NOT NULL,
+                stage1_points REAL, stage2_points REAL, final_total REAL
+            );
+            CREATE TABLE IF NOT EXISTS players(
+                id INTEGER PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES teams(id),
+                member_no INTEGER NOT NULL, name TEXT NOT NULL, UNIQUE(team_id,member_no)
+            );
+            CREATE TABLE IF NOT EXISTS users(
+                id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+                role TEXT NOT NULL, team_id INTEGER REFERENCES teams(id),
+                player_id INTEGER REFERENCES players(id), enabled INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS sessions(
+                token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+                expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS event_state(
+                id INTEGER PRIMARY KEY CHECK(id=1), current_phase INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'not_started', group_no INTEGER NOT NULL DEFAULT 1,
+                group_count INTEGER NOT NULL DEFAULT 1, attempt_no INTEGER NOT NULL DEFAULT 1,
+                countdown_end_ms INTEGER, buzz_winner_team_id INTEGER,
+                current_question_no INTEGER NOT NULL DEFAULT 1,
+                qualified_direct_json TEXT NOT NULL DEFAULT '[]',
+                qualified_revival_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE IF NOT EXISTS phase_participants(
+                phase INTEGER NOT NULL, team_id INTEGER NOT NULL REFERENCES teams(id),
+                group_no INTEGER NOT NULL, order_no INTEGER NOT NULL, PRIMARY KEY(phase,team_id)
+            );
+            CREATE TABLE IF NOT EXISTS score_entries(
+                id INTEGER PRIMARY KEY, phase INTEGER NOT NULL, team_id INTEGER NOT NULL REFERENCES teams(id),
+                player_id INTEGER REFERENCES players(id), group_no INTEGER NOT NULL DEFAULT 1,
+                attempt_no INTEGER NOT NULL DEFAULT 1, value REAL NOT NULL, kind TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '', valid INTEGER NOT NULL DEFAULT 1,
+                created_by INTEGER REFERENCES users(id), created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS judge_scores(
+                id INTEGER PRIMARY KEY, phase INTEGER NOT NULL DEFAULT 5,
+                team_id INTEGER NOT NULL REFERENCES teams(id), judge_user_id INTEGER NOT NULL REFERENCES users(id),
+                attempt_no INTEGER NOT NULL DEFAULT 1, professional REAL NOT NULL, standard REAL NOT NULL,
+                communication REAL NOT NULL, stage_presence REAL NOT NULL, weighted REAL NOT NULL,
+                confirmed INTEGER NOT NULL DEFAULT 0, valid INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
+                UNIQUE(team_id,judge_user_id,attempt_no)
+            );
+            CREATE TABLE IF NOT EXISTS questions(
+                id INTEGER PRIMARY KEY, phase INTEGER NOT NULL, prompt TEXT NOT NULL,
+                answer TEXT NOT NULL DEFAULT '', tier INTEGER, enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS question_assignments(
+                id INTEGER PRIMARY KEY, phase INTEGER NOT NULL, group_no INTEGER NOT NULL,
+                attempt_no INTEGER NOT NULL, team_id INTEGER NOT NULL REFERENCES teams(id),
+                slot_no INTEGER NOT NULL, question_id INTEGER NOT NULL REFERENCES questions(id),
+                valid INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS operation_log(
+                id INTEGER PRIMARY KEY, actor_id INTEGER REFERENCES users(id), action TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+            );
+            """
+        )
+        if con.execute("SELECT COUNT(*) FROM event_state").fetchone()[0] == 0:
+            con.execute("INSERT INTO event_state(id) VALUES(1)")
+        if APP_ENV != "production" and con.execute("SELECT COUNT(*) FROM teams").fetchone()[0] == 0:
+            for number in range(1, 39):
+                con.execute("INSERT INTO teams(team_no,name) VALUES(?,?)", (number, f"队伍{number:02d}"))
+                team_id = con.execute("SELECT id FROM teams WHERE team_no=?", (number,)).fetchone()["id"]
+                for member_no in range(1, 4):
+                    con.execute(
+                        "INSERT INTO players(team_id,member_no,name) VALUES(?,?,?)",
+                        (team_id, member_no, f"选手{member_no}"),
+                    )
+            players = con.execute("SELECT id,team_id FROM players ORDER BY id").fetchall()
+            demo_users: list[tuple[str, str, int | None, int | None]] = [
+                ("admin", "developer", None, None),
+                ("referee", "referee", None, None),
+                ("screen", "projection", None, None),
+            ]
+            demo_users.extend((f"judge{i:02d}", "judge", None, None) for i in range(1, 31))
+            demo_users.extend(
+                (f"player{i:03d}", "player", row["team_id"], row["id"])
+                for i, row in enumerate(players, 1)
+            )
+            for username, role, team_id, player_id in demo_users:
+                con.execute(
+                    "INSERT INTO users(username,password_hash,role,team_id,player_id) VALUES(?,?,?,?,?)",
+                    (username, password_hash("demo123!"), role, team_id, player_id),
+                )
+            team_ids = [r["id"] for r in con.execute("SELECT id FROM teams ORDER BY team_no")]
+            con.executemany(
+                "INSERT INTO phase_participants(phase,team_id,group_no,order_no) VALUES(1,?,1,?)",
+                [(team_id, i) for i, team_id in enumerate(team_ids, 1)],
+            )
+        if APP_ENV == "production" and os.getenv("BOOTSTRAP_ADMIN_PASSWORD"):
+            if con.execute("SELECT COUNT(*) FROM users WHERE role='developer'").fetchone()[0] == 0:
+                con.execute(
+                    "INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                    ("admin", password_hash(os.environ["BOOTSTRAP_ADMIN_PASSWORD"]), "developer"),
+                )
+        con.commit()
+
+
+init_db()
+app = FastAPI(title="西南大区赛竞赛系统")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+def user_from_header(authorization: str | None) -> dict[str, Any]:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "请先登录")
+    token_hash = hashlib.sha256(authorization[7:].strip().encode()).hexdigest()
+    with closing(connect()) as con:
+        row = con.execute(
+            """SELECT u.id,u.username,u.role,u.team_id,u.player_id FROM sessions s
+               JOIN users u ON u.id=s.user_id
+               WHERE s.token_hash=? AND s.expires_at>? AND u.enabled=1""",
+            (token_hash, int(time.time())),
+        ).fetchone()
+    if not row:
+        raise HTTPException(401, "登录已失效，请重新登录")
+    return dict(row)
+
+
+def require_role(user: dict[str, Any], *roles: str) -> None:
+    if user["role"] not in roles:
+        raise HTTPException(403, "当前账号没有此操作权限")
+
+
+def log_action(con: sqlite3.Connection, user_id: int, action: str, details: str = "") -> None:
+    con.execute(
+        "INSERT INTO operation_log(actor_id,action,details,created_at) VALUES(?,?,?,?)",
+        (user_id, action, details[:500], int(time.time())),
+    )
+
+
+def read_state(con: sqlite3.Connection) -> dict[str, Any]:
+    return dict(con.execute("SELECT * FROM event_state WHERE id=1").fetchone())
+
+
+def phase_team_ids(con: sqlite3.Connection, phase: int) -> list[int]:
+    if phase == 1:
+        return [r["id"] for r in con.execute("SELECT id FROM teams ORDER BY team_no")]
+    return [r["team_id"] for r in con.execute(
+        "SELECT team_id FROM phase_participants WHERE phase=? ORDER BY group_no,order_no", (phase,)
+    )]
+
+
+def score_snapshot(con: sqlite3.Connection) -> list[dict[str, Any]]:
+    teams = con.execute("SELECT * FROM teams ORDER BY team_no").fetchall()
+    result: list[dict[str, Any]] = []
+    for team in teams:
+        team_id = team["id"]
+        players = con.execute(
+            "SELECT id,member_no,name FROM players WHERE team_id=? ORDER BY member_no", (team_id,)
+        ).fetchall()
+        individual_scores: list[float] = []
+        for player in players:
+            row = con.execute(
+                """SELECT value FROM score_entries WHERE phase=1 AND player_id=?
+                   AND kind='individual' AND valid=1 ORDER BY id DESC LIMIT 1""",
+                (player["id"],),
+            ).fetchone()
+            if row:
+                individual_scores.append(float(row["value"]))
+        phase1 = sum(individual_scores) / 3 if len(individual_scores) == 3 else 0.0
+        phase1 += float(con.execute(
+            "SELECT COALESCE(SUM(value),0) FROM score_entries WHERE phase=1 AND team_id=? AND kind='adjustment' AND valid=1",
+            (team_id,),
+        ).fetchone()[0])
+        phase_points = {}
+        for phase in (2, 3, 4):
+            phase_points[phase] = float(con.execute(
+                "SELECT COALESCE(SUM(value),0) FROM score_entries WHERE phase=? AND team_id=? AND valid=1",
+                (phase, team_id),
+            ).fetchone()[0])
+        prelim = phase1 + phase_points[2] + phase_points[3]
+        judge_rows = con.execute(
+            """SELECT weighted FROM judge_scores WHERE team_id=? AND phase=5
+               AND valid=1 AND confirmed=1 ORDER BY weighted""",
+            (team_id,),
+        ).fetchall()
+        judge_average = round(sum(float(r["weighted"]) for r in judge_rows[6:-6]) / 18, 2) if len(judge_rows) == 30 else None
+        result.append({
+            "id": team_id, "team_no": team["team_no"], "name": team["name"],
+            "players": [dict(p) for p in players],
+            "phase1": round(phase1, 2), "phase2": round(phase_points[2], 2),
+            "phase3": round(phase_points[3], 2), "phase4": round(phase_points[4], 2),
+            "prelim_total": round(prelim, 2), "judge_average": judge_average,
+            "stage1_points": team["stage1_points"], "stage2_points": team["stage2_points"],
+            "final_total": team["final_total"],
+        })
+    return result
+
+
+def current_attempt(con: sqlite3.Connection, phase: int, group_no: int) -> int:
+    rows = con.execute(
+        "SELECT attempt_no FROM question_assignments WHERE phase=? AND group_no=? ORDER BY attempt_no DESC LIMIT 1",
+        (phase, group_no),
+    ).fetchone()
+    return int(rows["attempt_no"]) if rows else 1
+
+
+def group_team_ids(con: sqlite3.Connection, phase: int, group_no: int) -> list[int]:
+    if phase == 1:
+        return phase_team_ids(con, 1)
+    return [r["team_id"] for r in con.execute(
+        "SELECT team_id FROM phase_participants WHERE phase=? AND group_no=? ORDER BY order_no",
+        (phase, group_no),
+    )]
+
+
+def question_count(phase: int, team_count: int) -> int:
+    return {2: 10, 3: team_count, 4: 12}.get(phase, 0)
+
+
+def draw_questions(
+    con: sqlite3.Connection, phase: int, group_no: int, attempt: int, team_ids: list[int]
+) -> list[int]:
+    if phase not in (2, 3, 4) or not team_ids:
+        return []
+    needed = question_count(phase, len(team_ids))
+    marks = ",".join("?" for _ in team_ids)
+    used = {
+        r["question_id"] for r in con.execute(
+            f"SELECT DISTINCT question_id FROM question_assignments WHERE team_id IN ({marks})",
+            team_ids,
+        )
+    }
+    candidates = con.execute(
+        "SELECT id FROM questions WHERE phase=? AND enabled=1 ORDER BY RANDOM()", (phase,)
+    ).fetchall()
+    selected = [r["id"] for r in candidates if r["id"] not in used][:needed]
+    if len(selected) < needed:
+        raise HTTPException(409, f"本组可用新题不足，需要{needed}道，目前只有{len(selected)}道")
+    if phase == 3:
+        for team_id, question_id in zip(team_ids, selected):
+            con.execute(
+                """INSERT INTO question_assignments(phase,group_no,attempt_no,team_id,slot_no,question_id)
+                   VALUES(?,?,?,?,1,?)""",
+                (phase, group_no, attempt, team_id, question_id),
+            )
+    else:
+        for team_id in team_ids:
+            for slot_no, question_id in enumerate(selected, 1):
+                con.execute(
+                    """INSERT INTO question_assignments(phase,group_no,attempt_no,team_id,slot_no,question_id)
+                       VALUES(?,?,?,?,?,?)""",
+                    (phase, group_no, attempt, team_id, slot_no, question_id),
+                )
+    return selected
+
+
+def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
+    with closing(connect()) as con:
+        state = read_state(con)
+        all_teams = score_snapshot(con)
+        visible_ids = set(phase_team_ids(con, state["current_phase"]))
+        if user["role"] == "player":
+            visible_ids = {user["team_id"]}
+        teams = [t for t in all_teams if t["id"] in visible_ids]
+        score_key = "prelim_total" if state["current_phase"] <= 3 else (
+            "phase4" if state["current_phase"] == 4 else "judge_average"
+        )
+        teams.sort(key=lambda t: (-(t[score_key] or 0), t["team_no"]))
+        phase_counts = {
+            int(r["phase"]): int(r["n"]) for r in con.execute(
+                "SELECT phase,COUNT(*) AS n FROM phase_participants GROUP BY phase"
+            )
+        }
+        active_group_ids = set(group_team_ids(con, state["current_phase"], state["group_no"]))
+        active_team = None
+        if state["current_phase"] == 5 and state["group_no"] <= 12:
+            active_team = next((t for t in teams if t["id"] in active_group_ids), None)
+        return {
+            "state": state, "phase_name": PHASE_NAMES[state["current_phase"]],
+            "role_name": ROLE_NAMES[user["role"]], "user": user,
+            "teams": teams, "total_teams": len(teams), "active_group_ids": list(active_group_ids),
+            "active_team": active_team, "phase_team_counts": phase_counts,
+        }
+
+
+@app.post("/api/login")
+def login(payload: dict[str, Any]) -> dict[str, Any]:
+    username = str(payload.get("username", "")).strip()
+    password = str(payload.get("password", ""))
+    with closing(connect()) as con:
+        row = con.execute(
+            "SELECT id,username,password_hash,role,team_id,player_id FROM users WHERE username=? AND enabled=1",
+            (username,),
+        ).fetchone()
+        if not row or not password_matches(password, row["password_hash"]):
+            raise HTTPException(401, "账号或密码不正确")
+        token = secrets.token_urlsafe(32)
+        con.execute(
+            "INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+            (hashlib.sha256(token.encode()).hexdigest(), row["id"], int(time.time()) + SESSION_SECONDS, int(time.time())),
+        )
+        con.commit()
+        return {
+            "token": token, "expires_in": SESSION_SECONDS,
+            "user": {k: row[k] for k in ("id", "username", "role", "team_id", "player_id")},
+        }
+
+
+@app.get("/api/me")
+def me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    return {"user": user, "role_name": ROLE_NAMES[user["role"]]}
+
+
+@app.post("/api/logout")
+def logout(authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    if authorization and authorization.startswith("Bearer "):
+        token_hash = hashlib.sha256(authorization[7:].strip().encode()).hexdigest()
+        with closing(connect()) as con:
+            con.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+            con.commit()
+    return {"ok": True}
+
+
+@app.get("/api/state")
+def get_state(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    return dashboard_payload(user_from_header(authorization))
+
+
+@app.get("/api/players")
+def list_players(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        rows = con.execute(
+            """SELECT p.id,p.name,p.member_no,t.id AS team_id,t.team_no,t.name AS team_name
+               FROM players p JOIN teams t ON t.id=p.team_id ORDER BY t.team_no,p.member_no"""
+        ).fetchall()
+        return {"players": [dict(r) for r in rows]}
+
+
+@app.post("/api/scores/phase1")
+async def enter_phase1_score(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    participant_id = int(payload.get("participant_id", 0))
+    score = float(payload.get("score", -1))
+    if not 0 <= score <= 100:
+        raise HTTPException(400, "第一环节个人分数必须在0到100之间")
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["current_phase"] != 1 or state["status"] != "running":
+            raise HTTPException(409, "第一环节当前不在录分状态")
+        player = con.execute("SELECT id,team_id FROM players WHERE id=?", (participant_id,)).fetchone()
+        if not player:
+            raise HTTPException(404, "未找到该选手")
+        con.execute(
+            "UPDATE score_entries SET valid=0 WHERE phase=1 AND player_id=? AND valid=1", (participant_id,)
+        )
+        con.execute(
+            """INSERT INTO score_entries(phase,team_id,player_id,attempt_no,value,kind,created_by,created_at)
+               VALUES(1,?,?,1,?,'individual',?,?)""",
+            (player["team_id"], participant_id, score, user["id"], int(time.time())),
+        )
+        log_action(con, user["id"], "录入第一环节选手成绩", f"player_id={participant_id}; score={score}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/scores/team")
+async def enter_team_score(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    phase = int(payload.get("phase", 0))
+    team_id = int(payload.get("team_id", 0))
+    value = float(payload.get("value", 0))
+    kind = str(payload.get("kind", "score"))
+    note = str(payload.get("note", ""))[:300]
+    if phase not in (2, 3, 4):
+        raise HTTPException(400, "该接口仅用于第二至第四环节")
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["current_phase"] != phase or state["status"] != "running":
+            raise HTTPException(409, "当前环节不在计分状态")
+        membership = con.execute(
+            "SELECT group_no FROM phase_participants WHERE phase=? AND team_id=?", (phase, team_id)
+        ).fetchone()
+        if not membership or membership["group_no"] != state["group_no"]:
+            raise HTTPException(400, "只能录入当前上场组的成绩")
+        if phase == 2 and kind == "answer" and value not in (10, -10):
+            raise HTTPException(400, "第二环节答对加10分，答错扣10分")
+        if phase == 3 and kind == "answer" and value not in (10, -10, 20, -20, 30, -30):
+            raise HTTPException(400, "第三环节分值只能是10、20或30分")
+        con.execute(
+            """INSERT INTO score_entries(phase,team_id,group_no,attempt_no,value,kind,note,created_by,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (phase, team_id, state["group_no"], state["attempt_no"], value, kind, note, user["id"], int(time.time())),
+        )
+        log_action(con, user["id"], "录入队伍环节成绩", f"phase={phase}; team_id={team_id}; value={value}; {note}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/scores/adjust")
+async def adjust_score(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    phase = int(payload.get("phase", 0))
+    team_id = int(payload.get("team_id", 0))
+    value = float(payload.get("value", 0))
+    note = str(payload.get("note", "")).strip()
+    if phase not in (1, 2, 3, 4) or not note:
+        raise HTTPException(400, "请选择环节并填写调整原因")
+    with closing(connect()) as con:
+        if not con.execute("SELECT 1 FROM teams WHERE id=?", (team_id,)).fetchone():
+            raise HTTPException(404, "未找到队伍")
+        state = read_state(con)
+        con.execute(
+            """INSERT INTO score_entries(phase,team_id,group_no,attempt_no,value,kind,note,created_by,created_at)
+               VALUES(?,?,?,?,?,'adjustment',?,?,?)""",
+            (phase, team_id, state["group_no"], state["attempt_no"], value, note[:300], user["id"], int(time.time())),
+        )
+        log_action(con, user["id"], "修正队伍分数", f"phase={phase}; team_id={team_id}; delta={value}; {note}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/phase/start")
+async def start_phase(authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["status"] != "not_started":
+            raise HTTPException(409, "当前环节状态不允许开始")
+        con.execute(
+            "UPDATE event_state SET status='running',countdown_end_ms=NULL,buzz_winner_team_id=NULL WHERE id=1"
+        )
+        log_action(con, user["id"], "开始环节", f"phase={state['current_phase']}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/phase/complete-group")
+async def complete_group(authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["status"] != "running":
+            raise HTTPException(409, "当前环节没有进行中的组")
+        if state["current_phase"] == 5:
+            active = con.execute(
+                "SELECT team_id FROM phase_participants WHERE phase=5 AND group_no=?", (state["group_no"],)
+            ).fetchone()
+            if active:
+                confirmed = con.execute(
+                    """SELECT COUNT(*) FROM judge_scores WHERE phase=5 AND team_id=? AND attempt_no=?
+                       AND valid=1 AND confirmed=1""",
+                    (active["team_id"], state["attempt_no"]),
+                ).fetchone()[0]
+                if confirmed != 30:
+                    raise HTTPException(409, f"该队伍尚有评委未确认（{confirmed}/30）")
+        if state["group_no"] < state["group_count"]:
+            con.execute("UPDATE event_state SET group_no=group_no+1,attempt_no=1 WHERE id=1")
+        else:
+            con.execute("UPDATE event_state SET status='pending_settlement' WHERE id=1")
+        log_action(con, user["id"], "完成当前组", f"phase={state['current_phase']}; group={state['group_no']}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+def set_phase_participants(con: sqlite3.Connection, phase: int, teams: list[dict[str, Any]], group_size: int) -> None:
+    con.execute("DELETE FROM phase_participants WHERE phase=?", (phase,))
+    for index, team in enumerate(teams):
+        con.execute(
+            "INSERT INTO phase_participants(phase,team_id,group_no,order_no) VALUES(?,?,?,?)",
+            (phase, team["id"], index // group_size + 1, index + 1),
+        )
+
+
+def settle_phase(con: sqlite3.Connection, phase: int) -> None:
+    scores = score_snapshot(con)
+    by_id = {t["id"]: t for t in scores}
+    if phase == 1:
+        count = con.execute(
+            "SELECT COUNT(*) FROM score_entries WHERE phase=1 AND kind='individual' AND valid=1"
+        ).fetchone()[0]
+        if count < 114:
+            raise HTTPException(409, f"第一环节尚未录入全部114名选手成绩（{count}/114）")
+        ordered = sorted(scores, key=lambda t: (-t["phase1"], t["team_no"]))
+        set_phase_participants(con, 2, ordered[:32], 8)
+    elif phase == 2:
+        ids = phase_team_ids(con, 2)
+        ordered = sorted((by_id[i] for i in ids), key=lambda t: (-t["prelim_total"], t["team_no"]))
+        set_phase_participants(con, 3, ordered[:24], 8)
+    elif phase == 3:
+        ordered = sorted(scores, key=lambda t: (-t["prelim_total"], t["team_no"]))
+        direct, revival = ordered[:10], ordered[10:26]
+        con.execute(
+            "UPDATE event_state SET qualified_direct_json=?,qualified_revival_json=? WHERE id=1",
+            (json.dumps([t["id"] for t in direct]), json.dumps([t["id"] for t in revival])),
+        )
+        set_phase_participants(con, 4, revival, 8)
+    elif phase == 4:
+        state = read_state(con)
+        direct_ids = json.loads(state["qualified_direct_json"])
+        direct = sorted((by_id[i] for i in direct_ids), key=lambda t: (-t["prelim_total"], t["team_no"]))
+        revival_ids = phase_team_ids(con, 4)
+        revival = sorted((by_id[i] for i in revival_ids), key=lambda t: (-t["phase4"], t["team_no"]))[:2]
+        finalists = direct + revival
+        for rank, team in enumerate(finalists, 1):
+            con.execute("UPDATE teams SET stage1_points=? WHERE id=?", (51 - rank, team["id"]))
+        set_phase_participants(con, 5, finalists, 1)
+    elif phase == 5:
+        averages: list[tuple[int, float]] = []
+        for team_id in phase_team_ids(con, 5):
+            rows = con.execute(
+                """SELECT weighted FROM judge_scores WHERE phase=5 AND team_id=?
+                   AND valid=1 AND confirmed=1 ORDER BY weighted""",
+                (team_id,),
+            ).fetchall()
+            if len(rows) != 30:
+                raise HTTPException(409, "每支队伍都必须有30位评委确认后才能结算")
+            average = round(sum(float(r["weighted"]) for r in rows[6:-6]) / 18, 2)
+            averages.append((team_id, average))
+        averages.sort(key=lambda item: (-item[1], item[0]))
+        for rank, (team_id, _) in enumerate(averages, 1):
+            stage2_points = 52 - rank * 2
+            stage1_points = con.execute(
+                "SELECT COALESCE(stage1_points,0) FROM teams WHERE id=?", (team_id,)
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE teams SET stage2_points=?,final_total=? WHERE id=?",
+                (stage2_points, stage1_points + stage2_points, team_id),
+            )
+
+
+@app.post("/api/phase/settle")
+async def confirm_settlement(authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["status"] != "pending_settlement":
+            raise HTTPException(409, "当前环节尚未进入待结算状态")
+        settle_phase(con, state["current_phase"])
+        con.execute("UPDATE event_state SET status='settled' WHERE id=1")
+        log_action(con, user["id"], "确认环节结算", f"phase={state['current_phase']}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/phase/advance")
+async def advance_phase(authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["status"] != "settled":
+            raise HTTPException(409, "本环节必须先由裁判确认结算")
+        if state["current_phase"] >= 5:
+            raise HTTPException(409, "第五环节已经结束")
+        next_phase = state["current_phase"] + 1
+        con.execute(
+            """UPDATE event_state SET current_phase=?,status='not_started',group_no=1,group_count=?,attempt_no=1,
+               countdown_end_ms=NULL,buzz_winner_team_id=NULL,current_question_no=1 WHERE id=1""",
+            (next_phase, GROUP_COUNTS[next_phase]),
+        )
+        log_action(con, user["id"], "进入下一环节", f"phase={next_phase}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/questions")
+def add_question(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer")
+    phase = int(payload.get("phase", 0))
+    prompt = str(payload.get("prompt", "")).strip()
+    answer = str(payload.get("answer", "")).strip()
+    tier = payload.get("tier")
+    if phase not in (2, 3, 4) or not prompt:
+        raise HTTPException(400, "题目须选择第二至第四环节并填写题干")
+    if phase == 3 and int(tier or 0) not in (10, 20, 30):
+        raise HTTPException(400, "第三环节题目须标记10、20或30分档")
+    with closing(connect()) as con:
+        con.execute(
+            "INSERT INTO questions(phase,prompt,answer,tier,created_at) VALUES(?,?,?,?,?)",
+            (phase, prompt, answer, int(tier) if tier else None, int(time.time())),
+        )
+        log_action(con, user["id"], "添加题目", f"phase={phase}; {prompt[:80]}")
+        con.commit()
+    return {"ok": True}
+
+
+@app.post("/api/questions/draw")
+async def draw_current_questions(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        state = read_state(con)
+        phase, group_no = state["current_phase"], state["group_no"]
+        if phase not in (2, 3, 4):
+            raise HTTPException(400, "当前环节不使用题库抽题")
+        teams = group_team_ids(con, phase, group_no)
+        attempt = current_attempt(con, phase, group_no)
+        if con.execute(
+            "SELECT 1 FROM question_assignments WHERE phase=? AND group_no=? AND attempt_no=? AND valid=1 LIMIT 1",
+            (phase, group_no, attempt),
+        ).fetchone():
+            raise HTTPException(409, "本组本轮已经抽过题")
+        selected = draw_questions(con, phase, group_no, attempt, teams)
+        log_action(con, user["id"], "为当前组抽题", f"phase={phase}; group={group_no}; count={len(selected)}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True, "questions_drawn": len(selected)}
+
+
+@app.post("/api/phase/replay")
+async def replay_group(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        state = read_state(con)
+        phase = int(payload.get("phase", state["current_phase"]))
+        group_no = int(payload.get("group_no", state["group_no"]))
+        if phase != state["current_phase"] or phase not in (2, 3, 4, 5):
+            raise HTTPException(400, "仅支持当前环节按组重赛")
+        teams = group_team_ids(con, phase, group_no)
+        if not teams:
+            raise HTTPException(400, "该组没有参赛队伍")
+        attempt = current_attempt(con, phase, group_no) + 1
+        selected = draw_questions(con, phase, group_no, attempt, teams) if phase in (2, 3, 4) else []
+        marks = ",".join("?" for _ in teams)
+        con.execute(
+            f"UPDATE score_entries SET valid=0 WHERE phase=? AND group_no=? AND team_id IN ({marks}) AND valid=1",
+            [phase, group_no, *teams],
+        )
+        con.execute(
+            f"UPDATE judge_scores SET valid=0 WHERE phase=? AND team_id IN ({marks}) AND valid=1",
+            [phase, *teams],
+        )
+        if selected:
+            con.execute(
+                f"""UPDATE question_assignments SET valid=0 WHERE phase=? AND group_no=? AND team_id IN ({marks})
+                    AND valid=1 AND attempt_no<?""",
+                [phase, group_no, *teams, attempt],
+            )
+        con.execute(
+            """UPDATE event_state SET group_no=?,attempt_no=?,status='running',countdown_end_ms=NULL,
+               buzz_winner_team_id=NULL,current_question_no=1 WHERE id=1""",
+            (group_no, attempt),
+        )
+        log_action(con, user["id"], "重赛当前组", f"phase={phase}; group={group_no}; attempt={attempt}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True, "questions_drawn": len(selected), "attempt": attempt}
+
+
+@app.get("/api/questions/current")
+def current_questions(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    with closing(connect()) as con:
+        state = read_state(con)
+        team_id = user["team_id"] if user["role"] == "player" else None
+        query = """SELECT q.id,q.phase,q.prompt,q.answer,q.tier,a.slot_no,a.team_id
+                   FROM question_assignments a JOIN questions q ON q.id=a.question_id
+                   WHERE a.phase=? AND a.group_no=? AND a.attempt_no=? AND a.valid=1"""
+        params: list[Any] = [state["current_phase"], state["group_no"], state["attempt_no"]]
+        if team_id:
+            query += " AND a.team_id=?"
+            params.append(team_id)
+        query += " ORDER BY a.slot_no"
+        rows = [dict(r) for r in con.execute(query, params)]
+        if user["role"] in ("player", "projection"):
+            for row in rows:
+                row.pop("answer", None)
+        return {"questions": rows, "current_question_no": state["current_question_no"]}
+
+
+@app.post("/api/buzzer/start")
+async def start_buzzer(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    seconds = max(1, min(20, int(payload.get("seconds", 3))))
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["current_phase"] != 2 or state["status"] != "running":
+            raise HTTPException(409, "当前不在第二环节抢答")
+        deadline = int(time.time() * 1000) + seconds * 1000
+        con.execute(
+            "UPDATE event_state SET countdown_end_ms=?,buzz_winner_team_id=NULL WHERE id=1", (deadline,)
+        )
+        con.commit()
+    await broadcast_state()
+    return {"ok": True, "countdown_end_ms": deadline}
+
+
+@app.post("/api/buzzer/press")
+async def buzz(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "player")
+    async with BUZZ_LOCK:  # ponytail: single-process lock; use shared coordination if deploying multiple workers.
+        with closing(connect()) as con:
+            state = read_state(con)
+            if state["current_phase"] != 2 or state["status"] != "running" or not state["countdown_end_ms"]:
+                raise HTTPException(409, "当前没有开放抢答")
+            if int(time.time() * 1000) < state["countdown_end_ms"]:
+                return {"accepted": False, "reason": "too_early", "message": "倒计时结束前抢答无效"}
+            if state["buzz_winner_team_id"]:
+                return {"accepted": False, "reason": "already_won", "message": "已有队伍抢到答题机会"}
+            allowed = con.execute(
+                "SELECT 1 FROM phase_participants WHERE phase=2 AND team_id=? AND group_no=?",
+                (user["team_id"], state["group_no"]),
+            ).fetchone()
+            if not allowed:
+                return {"accepted": False, "reason": "not_active_group", "message": "本组之外的队伍不能抢答"}
+            con.execute("UPDATE event_state SET buzz_winner_team_id=? WHERE id=1", (user["team_id"],))
+            log_action(con, user["id"], "选手抢答成功", f"team_id={user['team_id']}")
+            con.commit()
+    await broadcast_state()
+    return {"accepted": True, "team_id": user["team_id"], "message": "抢答成功"}
+
+
+@app.post("/api/buzzer/result")
+async def buzzer_result(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    correct = bool(payload.get("correct"))
+    with closing(connect()) as con:
+        state = read_state(con)
+        team_id = state["buzz_winner_team_id"]
+        if state["current_phase"] != 2 or state["status"] != "running" or not team_id:
+            raise HTTPException(409, "当前没有待判定的抢答")
+        points = 10 if correct else -10
+        con.execute(
+            """INSERT INTO score_entries(phase,team_id,group_no,attempt_no,value,kind,note,created_by,created_at)
+               VALUES(2,?,?,?,?,?,?,?,?)""",
+            (team_id, state["group_no"], state["attempt_no"], points, "answer", "抢答正确" if correct else "抢答错误", user["id"], int(time.time())),
+        )
+        con.execute("UPDATE event_state SET buzz_winner_team_id=NULL,countdown_end_ms=NULL WHERE id=1")
+        log_action(con, user["id"], "判定抢答", f"team_id={team_id}; points={points}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/judge/score")
+async def judge_score(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "judge")
+    team_id = int(payload.get("team_id", 0))
+    values = [float(payload.get(k, -1)) for k in ("professional", "standard", "communication", "stage_presence")]
+    if any(value < 0 or value > 100 for value in values):
+        raise HTTPException(400, "四项评分均须在0到100之间")
+    confirmed = bool(payload.get("confirm", False))
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["current_phase"] != 5 or state["status"] != "running":
+            raise HTTPException(409, "第五环节尚未开放评委评分")
+        active = con.execute(
+            "SELECT 1 FROM phase_participants WHERE phase=5 AND team_id=? AND group_no=?",
+            (team_id, state["group_no"]),
+        ).fetchone()
+        if not active:
+            raise HTTPException(400, "当前不是该队伍的评分时段")
+        weighted = round(sum(value * weight for value, weight in zip(values, WEIGHTS)), 2)
+        con.execute(
+            """INSERT INTO judge_scores(phase,team_id,judge_user_id,attempt_no,professional,standard,
+               communication,stage_presence,weighted,confirmed,updated_at)
+               VALUES(5,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(team_id,judge_user_id,attempt_no) DO UPDATE SET
+               professional=excluded.professional,standard=excluded.standard,
+               communication=excluded.communication,stage_presence=excluded.stage_presence,
+               weighted=excluded.weighted,confirmed=excluded.confirmed,valid=1,updated_at=excluded.updated_at""",
+            (team_id, user["id"], state["attempt_no"], *values, weighted, int(confirmed), int(time.time())),
+        )
+        log_action(con, user["id"], "提交第五环节评委评分", f"team_id={team_id}; weighted={weighted}; confirmed={confirmed}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True, "weighted": weighted, "confirmed": confirmed}
+
+
+@app.get("/api/judge/progress")
+def judge_progress(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee", "judge")
+    with closing(connect()) as con:
+        rows = con.execute(
+            """SELECT t.id AS team_id,t.team_no,t.name,
+               COUNT(CASE WHEN j.confirmed=1 AND j.valid=1 THEN 1 END) AS confirmed
+               FROM teams t LEFT JOIN judge_scores j ON j.team_id=t.id AND j.phase=5
+               WHERE EXISTS(SELECT 1 FROM phase_participants p WHERE p.phase=5 AND p.team_id=t.id)
+               GROUP BY t.id ORDER BY t.team_no"""
+        ).fetchall()
+        return {"teams": [dict(row) for row in rows]}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket) -> None:
+    await ws.accept()
+    try:
+        packet = await ws.receive_json()
+        user = user_from_header("Bearer " + str(packet.get("token", "")))
+        SOCKETS.add(ws)
+        await ws.send_json({"type": "state", "payload": dashboard_payload(user)})
+        while True:
+            packet = await ws.receive_json()
+            if packet.get("type") == "ping":
+                await ws.send_json({"type": "pong", "at": int(time.time() * 1000)})
+    except (WebSocketDisconnect, HTTPException, ValueError):
+        pass
+    finally:
+        SOCKETS.discard(ws)
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+async def broadcast_state() -> None:
+    stale = []
+    for ws in list(SOCKETS):
+        try:
+            await ws.send_json({"type": "refresh"})
+        except Exception:
+            stale.append(ws)
+    for ws in stale:
+        SOCKETS.discard(ws)

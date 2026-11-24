@@ -125,7 +125,8 @@ def init_db() -> None:
             );
             CREATE TABLE IF NOT EXISTS questions(
                 id INTEGER PRIMARY KEY, phase INTEGER NOT NULL, prompt TEXT NOT NULL,
-                answer TEXT NOT NULL DEFAULT '', tier INTEGER, enabled INTEGER NOT NULL DEFAULT 1,
+                answer TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '[]',
+                tier INTEGER, enabled INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS question_assignments(
@@ -151,6 +152,9 @@ def init_db() -> None:
             );
             """
         )
+        question_columns = {row["name"] for row in con.execute("PRAGMA table_info(questions)")}
+        if "options" not in question_columns:
+            con.execute("ALTER TABLE questions ADD COLUMN options TEXT NOT NULL DEFAULT '[]'")
         con.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS unique_player_login ON users(player_id) WHERE role='player' AND player_id IS NOT NULL"
         )
@@ -185,6 +189,19 @@ def init_db() -> None:
             con.executemany(
                 "INSERT INTO phase_participants(phase,team_id,group_no,order_no) VALUES(1,?,1,?)",
                 [(team_id, i) for i, team_id in enumerate(team_ids, 1)],
+            )
+        if APP_ENV != "production" and con.execute(
+            "SELECT COUNT(*) FROM questions WHERE phase=0"
+        ).fetchone()[0] == 0:
+            question_bank = json.loads((DATA_DIR / "question-bank-arithmetic-10.json").read_text(encoding="utf-8"))
+            con.executemany(
+                """INSERT INTO questions(phase,prompt,answer,options,tier,created_at)
+                   VALUES(0,?,?,?,?,?)""",
+                [
+                    (question["prompt"], question["answer"], json.dumps(question["options"], ensure_ascii=False),
+                     question["tier"], int(time.time()))
+                    for question in question_bank
+                ],
             )
         if APP_ENV == "production" and os.getenv("BOOTSTRAP_ADMIN_PASSWORD"):
             if con.execute("SELECT COUNT(*) FROM users WHERE role='developer'").fetchone()[0] == 0:
@@ -386,7 +403,7 @@ def draw_questions(
         )
     }
     candidates = con.execute(
-        "SELECT id FROM questions WHERE phase=? AND enabled=1 ORDER BY RANDOM()", (phase,)
+        "SELECT id FROM questions WHERE phase IN (?,0) AND enabled=1 ORDER BY RANDOM()", (phase,)
     ).fetchall()
     selected = [r["id"] for r in candidates if r["id"] not in used][:needed]
     if len(selected) < needed:
@@ -556,6 +573,15 @@ def list_players(authorization: str | None = Header(default=None)) -> dict[str, 
         return {"players": [dict(r) for r in rows]}
 
 
+@app.get("/api/roster/template")
+def roster_template() -> FileResponse:
+    return FileResponse(
+        ROOT / "名单导入模板.csv",
+        media_type="text/csv; charset=utf-8",
+        filename="西南大区赛选手名单导入模板.csv",
+    )
+
+
 @app.post("/api/roster/import")
 def import_roster(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, Any]:
     user = user_from_header(authorization)
@@ -573,7 +599,7 @@ def import_roster(payload: dict[str, Any], authorization: str | None = Header(de
             team_name = str(row["team_name"]).strip()
             player_name = str(row["player_name"]).strip()
         except (KeyError, TypeError, ValueError):
-            raise HTTPException(400, "名单字段应为 team_no、team_name、member_no、player_name")
+            raise HTTPException(400, "名单表格须包含队伍编号、队伍名称、成员序号和选手姓名")
         key = (team_no, member_no)
         if team_no not in range(1, 39) or member_no not in (1, 2, 3) or key in seen:
             raise HTTPException(400, "队号须为1至38，每队成员序号为1至3且不能重复")
@@ -701,9 +727,12 @@ def list_questions(authorization: str | None = Header(default=None)) -> dict[str
     require_role(user, "developer", "referee")
     with closing(connect()) as con:
         rows = con.execute(
-            "SELECT id,phase,prompt,tier,enabled FROM questions ORDER BY phase,id DESC"
+            "SELECT id,phase,prompt,answer,options,tier,enabled FROM questions ORDER BY phase,id DESC"
         ).fetchall()
-        return {"questions": [dict(row) for row in rows]}
+        questions = [dict(row) for row in rows]
+        for question in questions:
+            question["options"] = json.loads(question["options"] or "[]")
+        return {"questions": questions}
 
 
 def parse_phase1_score(raw: Any, prefix: str = "") -> float:
@@ -796,14 +825,17 @@ async def import_phase1_scores(
         try:
             reader = csv.DictReader(StringIO(csv_text.lstrip("\ufeff")), strict=True)
             header = reader.fieldnames or []
-            if len(set(header)) != len(header) or not {"team_no", "member_no", "score"}.issubset(header):
-                raise HTTPException(400, "成绩 CSV 表头须包含 team_no、member_no、score")
+            team_column = next((name for name in ("队伍编号", "队号", "team_no") if name in header), None)
+            member_column = next((name for name in ("成员序号", "member_no") if name in header), None)
+            score_column = next((name for name in ("个人得分", "第一环节个人分数", "成绩", "score") if name in header), None)
+            if len(set(header)) != len(header) or not all((team_column, member_column, score_column)):
+                raise HTTPException(400, "成绩表格列须包含队伍编号、成员序号和个人得分")
             for row in reader:
                 prefix = f"第 {reader.line_num} 行："
                 if None in row or any(value is None for value in row.values()):
                     raise HTTPException(400, prefix + "列数与表头不符")
                 try:
-                    key = (int(row["team_no"]), int(row["member_no"]))
+                    key = (int(row[team_column]), int(row[member_column]))
                 except ValueError:
                     raise HTTPException(400, prefix + "队号和成员序号须为整数")
                 if key not in roster:
@@ -811,9 +843,9 @@ async def import_phase1_scores(
                 if key in seen:
                     raise HTTPException(400, prefix + "同一选手在文件中出现多次")
                 seen.add(key)
-                if row["score"].strip():
+                if row[score_column].strip():
                     player_id, team_id = roster[key]
-                    scores.append((player_id, team_id, parse_phase1_score(row["score"], prefix)))
+                    scores.append((player_id, team_id, parse_phase1_score(row[score_column], prefix)))
         except csv.Error:
             raise HTTPException(400, "成绩 CSV 格式有误，请使用本系统的模板")
         if not scores:
@@ -1168,15 +1200,23 @@ def add_question(payload: dict[str, Any], authorization: str | None = Header(def
     phase = int(payload.get("phase", 0))
     prompt = str(payload.get("prompt", "")).strip()
     answer = str(payload.get("answer", "")).strip()
+    options = payload.get("options")
+    if not isinstance(options, list) or len(options) != 4:
+        raise HTTPException(400, "每道题必须填写4个选项")
+    options = [str(option).strip() for option in options]
+    if any(not option for option in options) or len({option.casefold() for option in options}) != 4:
+        raise HTTPException(400, "4个选项不能为空或重复")
+    if answer not in options:
+        raise HTTPException(400, "正确答案必须与其中一个选项完全一致")
     tier = payload.get("tier")
-    if phase not in (2, 3, 4) or not prompt:
-        raise HTTPException(400, "题目须选择第二至第四环节并填写题干")
-    if phase == 3 and int(tier or 0) not in (10, 20, 30):
-        raise HTTPException(400, "第三环节题目须标记10、20或30分档")
+    if phase not in (0, 2, 3, 4) or not prompt:
+        raise HTTPException(400, "题目须选择通用题库或第二至第四环节，并填写题干")
+    if phase in (0, 3) and int(tier or 0) not in (10, 20, 30):
+        raise HTTPException(400, "通用题库和第三环节题目须标记10、20或30分档")
     with closing(connect()) as con:
         con.execute(
-            "INSERT INTO questions(phase,prompt,answer,tier,created_at) VALUES(?,?,?,?,?)",
-            (phase, prompt, answer, int(tier) if tier else None, int(time.time())),
+            "INSERT INTO questions(phase,prompt,answer,options,tier,created_at) VALUES(?,?,?,?,?,?)",
+            (phase, prompt, answer, json.dumps(options, ensure_ascii=False), int(tier) if tier else None, int(time.time())),
         )
         log_action(con, user["id"], "添加题目", f"phase={phase}; {prompt[:80]}")
         con.commit()
@@ -1402,7 +1442,7 @@ def current_questions(authorization: str | None = Header(default=None)) -> dict[
     with closing(connect()) as con:
         state = read_state(con)
         team_id = user["team_id"] if user["role"] == "player" else None
-        query = """SELECT DISTINCT q.id,q.phase,q.prompt,q.answer,q.tier,a.slot_no
+        query = """SELECT DISTINCT q.id,q.phase,q.prompt,q.answer,q.options,q.tier,a.slot_no
                    FROM question_assignments a JOIN questions q ON q.id=a.question_id
                    WHERE a.phase=? AND a.group_no=? AND a.attempt_no=? AND a.valid=1"""
         params: list[Any] = [state["current_phase"], state["group_no"], state["attempt_no"]]
@@ -1414,6 +1454,8 @@ def current_questions(authorization: str | None = Header(default=None)) -> dict[
             params.append(state["current_question_no"])
         query += " ORDER BY a.slot_no"
         rows = [dict(r) for r in con.execute(query, params)]
+        for row in rows:
+            row["options"] = json.loads(row["options"] or "[]")
         if user["role"] not in ("developer", "referee"):
             for row in rows:
                 row.pop("answer", None)
@@ -1452,7 +1494,7 @@ async def select_tier(payload: dict[str, Any], authorization: str | None = Heade
             )
         }
         candidates = con.execute(
-            "SELECT id FROM questions WHERE phase=3 AND tier=? AND enabled=1 ORDER BY RANDOM()",
+            "SELECT id FROM questions WHERE phase IN (0,3) AND tier=? AND enabled=1 ORDER BY RANDOM()",
             (tier,),
         ).fetchall()
         question_id = next((row["id"] for row in candidates if row["id"] not in used), None)
@@ -1465,11 +1507,13 @@ async def select_tier(payload: dict[str, Any], authorization: str | None = Heade
         )
         log_action(con, user["id"], "选手选择风险档位", f"team_id={user['team_id']}; tier={tier}")
         question = con.execute(
-            "SELECT id,prompt,tier FROM questions WHERE id=?", (question_id,)
+            "SELECT id,prompt,options,tier FROM questions WHERE id=?", (question_id,)
         ).fetchone()
         con.commit()
     await broadcast_state()
-    return {"ok": True, "question": dict(question)}
+    question_data = dict(question)
+    question_data["options"] = json.loads(question_data["options"] or "[]")
+    return {"ok": True, "question": question_data}
 
 
 @app.post("/api/buzzer/start")

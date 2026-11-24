@@ -571,7 +571,7 @@ function downloadPhase1Csv(players) {
     if (/^\s*[=+@-]/.test(name)) name = "'" + name;
     return '"' + name.replaceAll('"', '""') + '"';
   };
-  const data = ["team_no,member_no,score,team_name,player_name"];
+  const data = ["队伍编号,成员序号,个人得分,队伍名称,选手姓名"];
   for (const player of players) {
     data.push([
       player.team_no, player.member_no, player.phase1_score ?? "", csvName(player.team_name), csvName(player.name)
@@ -692,7 +692,7 @@ async function renderTeams() {
         player.member_no + "</td><td>" + escapeHtml(player.name) + "</td><td>" + scoreText(player.phase1_score) + "</td></tr>";
     }).join("");
     const importForm = currentUser.role === "developer"
-      ? '<section class="card section-spaced"><div class="card-header"><div><h2>导入正式名单</h2><p>CSV列：team_no、team_name、member_no、player_name；每队3人。</p></div></div><div class="card-body"><form id="roster-form" class="inline-form"><div class="field full"><label for="roster-file">选择 UTF-8 CSV 文件</label><input id="roster-file" class="input" type="file" accept=\".csv,text/csv\" required></div><button class="button button-primary" type="submit">校验并导入114名选手</button></form><p class="small-note">导入前系统校验38队、每队3人和成员序号，不完整时整批拒绝。</p></div></section>'
+      ? '<section class="card section-spaced"><div class="card-header"><div><h2>导入正式名单</h2><p>表格列：队伍编号、队伍名称、成员序号、选手姓名；每队3人。</p></div><a class="button button-secondary" href="/api/roster/template" download>下载名单模板</a></div><div class="card-body"><form id="roster-form" class="inline-form"><div class="field full"><label for="roster-file">选择名单 CSV 文件</label><input id="roster-file" class="input" type="file" accept=\".csv,text/csv\" required></div><button class="button button-primary" type="submit">校验并导入114名选手</button></form><p class="small-note">导入前系统校验38队、每队3人和成员序号，不完整时整批拒绝。</p></div></section>'
       : "";
     container.innerHTML = pageHeading("队伍与选手", "管理台账包含38支队伍和114名选手。", "") +
       '<section class="card"><div class="card-header"><div><h2>选手名册</h2><p>当前为本地测试占位名单，正式参赛名单待导入。</p></div><span class="status-tag">' +
@@ -712,14 +712,19 @@ async function renderTeams() {
       const text = await file.text();
       const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(function (line) { return line.trim(); });
       const header = lines.shift().split(",").map(function (cell) { return cell.trim().toLowerCase(); });
-      const index = {
-        team_no: header.indexOf("team_no"),
-        team_name: header.indexOf("team_name"),
-        member_no: header.indexOf("member_no"),
-        player_name: header.indexOf("player_name")
+      const columnNames = {
+        team_no: ["队伍编号", "队号", "team_no"],
+        team_name: ["队伍名称", "team_name"],
+        member_no: ["成员序号", "member_no"],
+        player_name: ["选手姓名", "选手", "player_name"]
       };
+      const index = {};
+      Object.keys(columnNames).forEach(function (field) {
+        index[field] = columnNames[field].map(function (name) { return header.indexOf(name); }).find(function (position) { return position >= 0; });
+        if (index[field] == null) index[field] = -1;
+      });
       if (Object.values(index).some(function (value) { return value < 0; })) {
-        showToast("CSV表头应为 team_no,team_name,member_no,player_name", "error");
+        showToast("表格列应包含队伍编号、队伍名称、成员序号和选手姓名", "error");
         return;
       }
       const parsed = lines.map(function (line) {
@@ -743,7 +748,7 @@ async function renderTeams() {
 
 async function renderQuestions() {
   const canEdit = currentUser.role === "developer";
-  const phaseOptions = '<option value="2">第二环节 · 抢答</option><option value="3">第三环节 · 风险选题</option><option value="4">第四环节 · 复活赛</option>';
+  const phaseOptions = '<option value="0">通用题库 · 第二至第四环节</option><option value="2">第二环节 · 抢答</option><option value="3">第三环节 · 风险选题</option><option value="4">第四环节 · 复活赛</option>';
   let html = pageHeading("题库与重赛", "重赛时排除本次参赛队伍以前做过的题，其他队伍用过的题仍可抽取。", "");
   const drawAction = [2, 4].includes(currentState.state.current_phase)
     ? '<button class="button button-secondary button-small" data-action="draw">为当前组抽题</button>'
@@ -751,22 +756,24 @@ async function renderQuestions() {
   html += '<section class="content-grid"><article class="card"><div class="card-header"><div><h2>当前组题目</h2><p>开发者维护题库，裁判负责抽题和重赛。</p></div>' + drawAction + '</div><div id="current-questions" class="card-body"><p class="small-note">正在读取题目…</p></div></article>';
   html += '<article class="card"><div class="card-header"><div><h2>题库录入</h2><p>' + (canEdit ? "仅开发者可新增题目。" : "当前账号可抽题和重赛，不能修改题库。") + "</p></div></div><div class=\"card-body\">";
   if (canEdit) {
-    html += '<form id="question-form" class="form-grid"><div class="field"><label for="question-phase">环节</label><select id="question-phase" class="select">' + phaseOptions + '</select></div>' +
-      '<div class="field" id="tier-field"><label for="question-tier">分档</label><select id="question-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div>' +
+    html += '<form id="question-form" class="form-grid"><div class="field"><label for="question-phase">题库范围</label><select id="question-phase" class="select">' + phaseOptions + '</select></div>' +
+      '<div class="field" id="tier-field"><label for="question-tier">风险选题分档</label><select id="question-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div>' +
       '<div class="field full"><label for="question-prompt">题目内容</label><textarea id="question-prompt" class="textarea" rows="4" required placeholder="输入题目"></textarea></div>' +
-      '<div class="field full"><label for="question-answer">答案或裁判判定提示</label><input id="question-answer" class="input" placeholder="选填"></div>' +
+      '<div class="field full"><label for="question-options">四个选项（每行一个）</label><textarea id="question-options" class="textarea" rows="4" required placeholder="每行填写一个选项，共四行"></textarea></div>' +
+      '<div class="field full"><label for="question-answer">正确答案（填写选项内容）</label><input id="question-answer" class="input" required placeholder="例如：7"></div>' +
       '<div class="full form-actions"><button class="button button-primary" type="submit">加入题库</button></div></form>';
   } else {
     html += '<div class="warning-box">题库内容由开发者维护。当前环节、分组和本轮已经抽取的题目会显示在左侧。</div>';
   }
-  html += "</div></article></section>";
+  html += '</div></article></section><section class="card section-spaced"><div class="card-header"><div><h2>独立题库 <span id="question-bank-count" class="small-note"></span></h2><p>题目与赛程分开保存；当前为可替换的10以内加减法演示题库。</p></div></div><div id="question-bank-list" class="card-body"><p class="small-note">正在读取题库…</p></div></section>';
   document.getElementById("main-content").innerHTML = html;
   bindPhaseControls();
   loadCurrentQuestions();
+  loadQuestionBank();
   const phaseSelect = document.getElementById("question-phase");
   if (phaseSelect) {
     phaseSelect.addEventListener("change", function () {
-      document.getElementById("tier-field").classList.toggle("is-hidden", this.value !== "3");
+      document.getElementById("tier-field").classList.toggle("is-hidden", !["0", "3"].includes(this.value));
     });
     phaseSelect.dispatchEvent(new Event("change"));
     document.getElementById("question-form").addEventListener("submit", async function (event) {
@@ -776,16 +783,56 @@ async function renderQuestions() {
           method: "POST",
           body: JSON.stringify({
             phase: Number(phaseSelect.value),
-            tier: Number(document.getElementById("question-tier").value),
+            tier: ["0", "3"].includes(phaseSelect.value) ? Number(document.getElementById("question-tier").value) : null,
             prompt: document.getElementById("question-prompt").value,
-            answer: document.getElementById("question-answer").value
+            options: document.getElementById("question-options").value.split(/\r?\n/).map(function (option) { return option.trim(); }).filter(Boolean),
+            answer: document.getElementById("question-answer").value.trim()
           })
         });
         this.reset();
         phaseSelect.dispatchEvent(new Event("change"));
         showToast("题目已加入题库", "success");
+        loadQuestionBank();
       } catch (error) { showToast(error.message, "error"); }
     });
+  }
+}
+
+function questionOptionsHtml(options) {
+  if (!Array.isArray(options) || options.length !== 4) return "";
+  return '<div class="question-options">' + options.map(function (option, index) {
+    return "<span><strong>" + "ABCD"[index] + ".</strong> " + escapeHtml(option) + "</span>";
+  }).join("") + "</div>";
+}
+
+function questionAnswerHtml(question) {
+  if (!question.answer) return "";
+  const index = Array.isArray(question.options) ? question.options.indexOf(question.answer) : -1;
+  const answer = index >= 0 ? "正确答案：" + "ABCD"[index] + ". " + question.answer : "答案提示：" + question.answer;
+  return '<p class="small-note">' + escapeHtml(answer) + "</p>";
+}
+
+async function loadQuestionBank() {
+  const container = document.getElementById("question-bank-list");
+  if (!container) return;
+  try {
+    const result = await api("/api/questions/list");
+    const questions = result.questions;
+    const count = document.getElementById("question-bank-count");
+    if (count) count.textContent = "· " + questions.length + " 道";
+    if (!questions.length) {
+      container.innerHTML = '<div class="empty-state">题库还是空的，可以在上方添加题目。</div>';
+      return;
+    }
+    const phaseNames = { 0: "通用", 2: "第二环节", 3: "第三环节", 4: "第四环节" };
+    const items = questions.map(function (question) {
+      return "<li><strong>" + escapeHtml(question.prompt) + "</strong> <span class=\"status-tag\">" +
+        escapeHtml(phaseNames[question.phase] || "题目") + (question.tier ? " · " + question.tier + "分档" : "") + "</span>" +
+        questionOptionsHtml(question.options) + questionAnswerHtml(question) + "</li>";
+    }).join("");
+    container.innerHTML = '<details class="question-bank-details"><summary>展开查看全部 ' + questions.length + ' 道题目</summary><ol class="question-list">' + items + "</ol></details>";
+  } catch (error) {
+    container.innerHTML = '<div class="warning-box">' + escapeHtml(error.message) + "</div>";
   }
 }
 
@@ -806,7 +853,7 @@ async function loadCurrentQuestions() {
     const items = result.questions.map(function (question) {
       return "<li><strong>" + escapeHtml(question.slot_no) + ".</strong> " + escapeHtml(question.prompt) +
         (question.tier ? ' <span class=\"status-tag\">' + question.tier + "分档</span>" : "") +
-        (question.answer ? '<p class=\"small-note\">答案提示：' + escapeHtml(question.answer) + "</p>" : "") + "</li>";
+        questionOptionsHtml(question.options) + questionAnswerHtml(question) + "</li>";
     }).join("");
     targets.forEach(function (target) {
       target.innerHTML = '<ol class="question-list">' + items + "</ol>";
@@ -891,7 +938,7 @@ function renderPlayer() {
         });
         const target = document.getElementById("player-question");
         if (target) target.innerHTML = '<div class="question-display"><span class="status-tag">' + result.question.tier +
-          "分档</span><p>" + escapeHtml(result.question.prompt) + "</p></div>";
+          "分档</span><p>" + escapeHtml(result.question.prompt) + "</p>" + questionOptionsHtml(result.question.options) + "</div>";
         showToast("题目已抽取", "success");
       } catch (error) {
         document.querySelectorAll("[data-tier]").forEach(function (node) { node.disabled = false; });
@@ -979,9 +1026,63 @@ function renderProjection() {
     '<div class="projection-progress">' + phaseStrip(state) + "</div>" +
     (data.buzz_winner ? '<div class="projection-winner"><strong>抢答成功</strong><span>' +
       escapeHtml(data.buzz_winner.team_name) + " · " + escapeHtml(data.buzz_winner.player_name) + "</span></div>" : "") +
-    '<div id="projection-question" class="projection-question"></div><div class="projection-body">' +
-    scoreTable(data.teams, state.current_phase) + "</div></section>";
+    '<div id="projection-question" class="projection-question"></div><section class="projection-board"><header class="projection-board-header"><div><h2>实时队伍积分</h2><p>按当前成绩排序 · 淘汰队伍不显示</p></div><span>' +
+    data.total_teams + " 支队伍</span></header><div class=\"projection-score-grid\">" + projectionTeamCards(data.teams, state.current_phase) +
+    '</div></section><button id="projection-fullscreen" class="projection-fullscreen" type="button" aria-label="进入全屏" aria-pressed="false" title="进入全屏">' +
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M4 4l6 6m10-1V4h-5m5 0-6 6M4 15v5h5m-5 0 6-6m10 1v5h-5m5 0-6-6"/></svg></button></section>';
   tickCountdown("projection-countdown");
+  bindProjectionFullscreen();
+}
+
+function projectionTeamCards(teams, phase) {
+  const currentLabel = phase === 4 ? "复活赛分" : phase === 5 ? "情景得分" : "本环节";
+  const totalLabel = phase === 5 ? "比赛总分" : phase === 4 ? "前三环节" : "前三环节累计";
+  return teams.map(function (team, index) {
+    const current = phase === 1 ? team.phase1 : phase === 2 ? team.phase2 : phase === 3 ? team.phase3 :
+      phase === 4 ? team.phase4 : team.judge_average;
+    const total = phase === 5 ? team.final_total : team.prelim_total;
+    const members = (team.players || []).map(function (player) { return escapeHtml(player.name); }).join(" · ");
+    const status = team.qualification_status
+      ? '<span class="projection-team-status">' + escapeHtml(team.qualification_status) + "</span>" : "";
+    return '<article class="projection-team-card' + (index < 3 ? " is-top-rank" : "") + '"><header class="projection-team-heading"><span class="projection-rank">' +
+      String(index + 1).padStart(2, "0") + '</span><strong title="' + escapeHtml(team.name) + '">' + escapeHtml(team.name) + "</strong>" + status +
+      '</header><p class="projection-member-names" title="' + members + '">' + (members || "选手信息待导入") +
+      '</p><div class="projection-team-scores"><div><span>' + currentLabel + '</span><strong>' + scoreText(current) +
+      '</strong></div><div><span>' + totalLabel + '</span><strong>' + scoreText(total) + "</strong></div></div></article>";
+  }).join("");
+}
+
+function updateProjectionFullscreenButton() {
+  const button = document.getElementById("projection-fullscreen");
+  if (!button) return;
+  const expanded = Boolean(document.fullscreenElement);
+  const label = expanded ? "退出全屏" : "进入全屏";
+  const path = expanded
+    ? "M9 4v5H4m0-5 6 6m5-6v5h5m0-5-6 6M9 20v-5H4m0 5 6-6m5 6v-5h5m0 5-6-6"
+    : "M4 9V4h5M4 4l6 6m10-1V4h-5m5 0-6 6M4 15v5h5m-5 0 6-6m10 1v5h-5m5 0-6-6";
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-pressed", String(expanded));
+  button.title = label;
+  button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg>';
+}
+
+function bindProjectionFullscreen() {
+  const button = document.getElementById("projection-fullscreen");
+  if (!button) return;
+  button.addEventListener("click", async function () {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen();
+      else throw new Error("当前浏览器不支持全屏");
+    } catch (error) {
+      showToast("浏览器未能切换全屏，请检查全屏权限。", "error");
+    }
+  });
+  if (!window.projectionFullscreenBound) {
+    document.addEventListener("fullscreenchange", updateProjectionFullscreenButton);
+    window.projectionFullscreenBound = true;
+  }
+  updateProjectionFullscreenButton();
 }
 
 function renderSystem() {

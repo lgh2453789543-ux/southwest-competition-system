@@ -361,7 +361,7 @@ function renderQuickOperations(state) {
       '<input id="phase1-file" class="input" type="file" accept=".csv,text/csv" required></div>' +
       '<button id="phase1-template" class="button button-quiet" type="button" disabled>下载成绩模板</button>' +
       '<button class="button button-secondary" type="submit">导入分数</button></form>' +
-      '<p class="small-note section-spaced">保留队号和成员序号，填写 score 列。空白成绩跳过，填写的分数覆盖对应选手的已录成绩。</p></div>';
+      '<p class="small-note section-spaced">保留队伍编号和成员序号，填写“个人得分”列。空白成绩跳过，填写的分数覆盖对应选手的已录成绩。</p></div>';
   }
   if (state.current_phase === 3 && state.status === "running") {
     html += '<div class="operation-box"><h3>第三环节计分</h3><p>答对加档位分，答错扣档位分；未作答记0分，不阻塞后续队伍。</p><form id="phase3-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>判定结果</label><select id="score-result" class="select"><option value="correct">正确</option><option value="wrong">错误</option><option value="unanswered">未作答</option></select></div><div class="field"><label>档位</label><select id="score-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div><button class="button button-primary" type="submit">记录分数</button></form></div>';

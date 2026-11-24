@@ -445,6 +445,119 @@ def list_players(authorization: str | None = Header(default=None)) -> dict[str, 
         return {"players": [dict(r) for r in rows]}
 
 
+@app.post("/api/roster/import")
+def import_roster(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer")
+    rows = payload.get("rows")
+    if not isinstance(rows, list) or len(rows) != 114:
+        raise HTTPException(400, "名单必须包含38队、每队3名选手，共114行")
+    normalized = []
+    seen = set()
+    counts: dict[int, int] = {}
+    for row in rows:
+        try:
+            team_no = int(row["team_no"])
+            member_no = int(row["member_no"])
+            team_name = str(row["team_name"]).strip()
+            player_name = str(row["player_name"]).strip()
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, "名单字段应为 team_no、team_name、member_no、player_name")
+        key = (team_no, member_no)
+        if team_no not in range(1, 39) or member_no not in (1, 2, 3) or key in seen:
+            raise HTTPException(400, "队号须为1至38，每队成员序号为1至3且不能重复")
+        if not team_name or not player_name:
+            raise HTTPException(400, "队伍名称和选手姓名不能为空")
+        seen.add(key)
+        counts[team_no] = counts.get(team_no, 0) + 1
+        normalized.append((team_no, team_name, member_no, player_name))
+    if set(counts) != set(range(1, 39)) or any(value != 3 for value in counts.values()):
+        raise HTTPException(400, "名单必须完整包含38支队伍，每队恰好3名选手")
+    with closing(connect()) as con:
+        for team_no, team_name, member_no, player_name in normalized:
+            con.execute(
+                "INSERT INTO teams(team_no,name) VALUES(?,?) ON CONFLICT(team_no) DO UPDATE SET name=excluded.name",
+                (team_no, team_name),
+            )
+            team_id = con.execute("SELECT id FROM teams WHERE team_no=?", (team_no,)).fetchone()["id"]
+            con.execute(
+                """INSERT INTO players(team_id,member_no,name) VALUES(?,?,?)
+                   ON CONFLICT(team_id,member_no) DO UPDATE SET name=excluded.name""",
+                (team_id, member_no, player_name),
+            )
+        log_action(con, user["id"], "导入正式队伍名单", "38支队伍，114名选手")
+        con.commit()
+    return {"ok": True, "teams": 38, "players": 114}
+
+
+@app.get("/api/accounts")
+def list_accounts(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer")
+    with closing(connect()) as con:
+        rows = con.execute(
+            """SELECT u.id,u.username,u.role,u.enabled,t.team_no,t.name AS team_name,p.name AS player_name
+               FROM users u LEFT JOIN teams t ON t.id=u.team_id
+               LEFT JOIN players p ON p.id=u.player_id ORDER BY u.role,u.username"""
+        ).fetchall()
+        return {"accounts": [dict(row) for row in rows]}
+
+
+@app.post("/api/accounts")
+def create_account(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer")
+    username = str(payload.get("username", "")).strip()
+    password = str(payload.get("password", ""))
+    role = str(payload.get("role", ""))
+    if len(username) < 3 or len(username) > 40 or len(password) < 8:
+        raise HTTPException(400, "账号长度须为3至40位，密码至少8位")
+    if role not in ROLE_NAMES:
+        raise HTTPException(400, "无效的账号角色")
+    with closing(connect()) as con:
+        team_id = player_id = None
+        if role == "player":
+            player_id = int(payload.get("player_id", 0))
+            player = con.execute("SELECT id,team_id FROM players WHERE id=?", (player_id,)).fetchone()
+            if not player:
+                raise HTTPException(400, "选手账号必须关联一名选手")
+            team_id = player["team_id"]
+        try:
+            con.execute(
+                "INSERT INTO users(username,password_hash,role,team_id,player_id) VALUES(?,?,?,?,?)",
+                (username, password_hash(password), role, team_id, player_id),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "账号名已存在")
+        log_action(con, user["id"], "创建账号", f"username={username}; role={role}")
+        con.commit()
+    return {"ok": True}
+
+
+@app.get("/api/logs")
+def list_logs(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        rows = con.execute(
+            """SELECT l.id,l.action,l.details,l.created_at,u.username
+               FROM operation_log l LEFT JOIN users u ON u.id=l.actor_id
+               ORDER BY l.id DESC LIMIT 100"""
+        ).fetchall()
+        return {"logs": [dict(row) for row in rows]}
+
+
+@app.get("/api/questions/list")
+def list_questions(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        rows = con.execute(
+            "SELECT id,phase,prompt,tier,enabled FROM questions ORDER BY phase,id DESC"
+        ).fetchall()
+        return {"questions": [dict(row) for row in rows]}
+
+
 @app.post("/api/scores/phase1")
 async def enter_phase1_score(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
     user = user_from_header(authorization)
@@ -583,6 +696,13 @@ async def complete_group(authorization: str | None = Header(default=None)) -> di
                 ).fetchone()
                 if not has_question:
                     raise HTTPException(409, "本组仍有队伍未选档位并抽题")
+                has_score = con.execute(
+                    """SELECT 1 FROM score_entries WHERE phase=3 AND group_no=? AND team_id=?
+                       AND attempt_no=? AND kind='answer' AND valid=1 LIMIT 1""",
+                    (group_no, team_id, state["attempt_no"]),
+                ).fetchone()
+                if not has_score:
+                    raise HTTPException(409, "本组仍有队伍未完成答题判分")
         if state["current_phase"] == 5:
             active = con.execute(
                 "SELECT team_id FROM phase_participants WHERE phase=5 AND group_no=?", (state["group_no"],)
@@ -814,7 +934,7 @@ def current_questions(authorization: str | None = Header(default=None)) -> dict[
         if team_id:
             query += " AND a.team_id=?"
             params.append(team_id)
-        elif state["current_phase"] in (2, 4):
+        if state["current_phase"] in (2, 4):
             query += " AND a.slot_no=?"
             params.append(state["current_question_no"])
         query += " ORDER BY a.slot_no"
@@ -951,6 +1071,28 @@ async def buzzer_result(payload: dict[str, Any], authorization: str | None = Hea
                current_question_no=current_question_no+1 WHERE id=1"""
         )
         log_action(con, user["id"], "判定抢答", f"team_id={team_id}; points={points}")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/buzzer/skip")
+async def skip_buzzer_question(authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["current_phase"] != 2 or state["status"] != "running":
+            raise HTTPException(409, "当前不在第二环节抢答")
+        if state["buzz_winner_team_id"]:
+            raise HTTPException(409, "已有队伍抢到答题机会，请先判定回答")
+        if state["current_question_no"] > 10:
+            raise HTTPException(409, "本组10道抢答题已完成")
+        con.execute(
+            """UPDATE event_state SET current_question_no=current_question_no+1,
+               countdown_end_ms=NULL,buzz_winner_team_id=NULL WHERE id=1"""
+        )
+        log_action(con, user["id"], "无人抢答，跳过本题", f"group={state['group_no']}; q={state['current_question_no']}")
         con.commit()
     await broadcast_state()
     return {"ok": True}

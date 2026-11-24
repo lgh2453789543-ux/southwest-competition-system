@@ -270,11 +270,26 @@ def score_snapshot(con: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def current_attempt(con: sqlite3.Connection, phase: int, group_no: int) -> int:
-    rows = con.execute(
-        "SELECT attempt_no FROM question_assignments WHERE phase=? AND group_no=? ORDER BY attempt_no DESC LIMIT 1",
-        (phase, group_no),
-    ).fetchone()
-    return int(rows["attempt_no"]) if rows else 1
+    attempts = []
+    for table in ("question_assignments", "score_entries"):
+        row = con.execute(
+            f"SELECT MAX(attempt_no) AS value FROM {table} WHERE phase=? AND group_no=?",
+            (phase, group_no),
+        ).fetchone()
+        if row and row["value"] is not None:
+            attempts.append(int(row["value"]))
+    if phase == 5:
+        team = con.execute(
+            "SELECT team_id FROM phase_participants WHERE phase=5 AND group_no=?", (group_no,)
+        ).fetchone()
+        if team:
+            row = con.execute(
+                "SELECT MAX(attempt_no) AS value FROM judge_scores WHERE phase=5 AND team_id=?",
+                (team["team_id"],),
+            ).fetchone()
+            if row and row["value"] is not None:
+                attempts.append(int(row["value"]))
+    return max(attempts, default=1)
 
 
 def group_team_ids(con: sqlite3.Connection, phase: int, group_no: int) -> list[int]:
@@ -295,6 +310,8 @@ def draw_questions(
 ) -> list[int]:
     if phase not in (2, 3, 4) or not team_ids:
         return []
+    if phase == 3:
+        raise HTTPException(400, "第三环节由队伍先选10、20或30分档，再抽取对应题目")
     needed = question_count(phase, len(team_ids))
     marks = ",".join("?" for _ in team_ids)
     used = {
@@ -332,9 +349,21 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
         state = read_state(con)
         all_teams = score_snapshot(con)
         visible_ids = set(phase_team_ids(con, state["current_phase"]))
+        direct_ids = set(json.loads(state["qualified_direct_json"]))
+        revival_ids = set(json.loads(state["qualified_revival_json"]))
+        if state["current_phase"] == 3 and state["status"] == "settled":
+            visible_ids = direct_ids | revival_ids
+        if state["current_phase"] == 4:
+            visible_ids = set(phase_team_ids(con, 5)) if state["status"] == "settled" else direct_ids | revival_ids
         if user["role"] == "player":
             visible_ids = {user["team_id"]}
         teams = [t for t in all_teams if t["id"] in visible_ids]
+        for team in teams:
+            team["qualification_status"] = (
+                "直通第五环节" if team["id"] in direct_ids and state["current_phase"] in (3, 4)
+                else "参加复活赛" if team["id"] in revival_ids and state["current_phase"] in (3, 4)
+                else ""
+            )
         score_key = "prelim_total" if state["current_phase"] <= 3 else (
             "phase4" if state["current_phase"] == 4 else "judge_average"
         )
@@ -348,11 +377,15 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
         active_team = None
         if state["current_phase"] == 5 and state["group_no"] <= 12:
             active_team = next((t for t in teams if t["id"] in active_group_ids), None)
+        player_status = ""
+        if user["role"] == "player" and state["current_phase"] == 4 and user["team_id"] in direct_ids:
+            player_status = "已直通第五环节，等待复活赛结束"
         return {
             "state": state, "phase_name": PHASE_NAMES[state["current_phase"]],
             "role_name": ROLE_NAMES[user["role"]], "user": user,
             "teams": teams, "total_teams": len(teams), "active_group_ids": list(active_group_ids),
             "active_team": active_team, "phase_team_counts": phase_counts,
+            "qualified_direct_ids": list(direct_ids), "player_status": player_status,
         }
 
 
@@ -509,6 +542,17 @@ async def start_phase(authorization: str | None = Header(default=None)) -> dict[
         state = read_state(con)
         if state["status"] != "not_started":
             raise HTTPException(409, "当前环节状态不允许开始")
+        phase, group_no = state["current_phase"], state["group_no"]
+        attempt = current_attempt(con, phase, group_no)
+        if phase in (2, 4):
+            assigned = con.execute(
+                """SELECT 1 FROM question_assignments WHERE phase=? AND group_no=?
+                   AND attempt_no=? AND valid=1 LIMIT 1""",
+                (phase, group_no, attempt),
+            ).fetchone()
+            if not assigned:
+                draw_questions(con, phase, group_no, attempt, group_team_ids(con, phase, group_no))
+        con.execute("UPDATE event_state SET attempt_no=? WHERE id=1", (attempt,))
         con.execute(
             "UPDATE event_state SET status='running',countdown_end_ms=NULL,buzz_winner_team_id=NULL WHERE id=1"
         )
@@ -526,6 +570,19 @@ async def complete_group(authorization: str | None = Header(default=None)) -> di
         state = read_state(con)
         if state["status"] != "running":
             raise HTTPException(409, "当前环节没有进行中的组")
+        phase, group_no = state["current_phase"], state["group_no"]
+        if phase == 2 and state["current_question_no"] <= 10:
+            raise HTTPException(409, "第二环节10道抢答题尚未完成")
+        if phase == 3:
+            teams = group_team_ids(con, phase, group_no)
+            for team_id in teams:
+                has_question = con.execute(
+                    """SELECT 1 FROM question_assignments WHERE phase=3 AND group_no=? AND team_id=?
+                       AND attempt_no=? AND valid=1 LIMIT 1""",
+                    (group_no, team_id, state["attempt_no"]),
+                ).fetchone()
+                if not has_question:
+                    raise HTTPException(409, "本组仍有队伍未选档位并抽题")
         if state["current_phase"] == 5:
             active = con.execute(
                 "SELECT team_id FROM phase_participants WHERE phase=5 AND group_no=?", (state["group_no"],)
@@ -539,7 +596,13 @@ async def complete_group(authorization: str | None = Header(default=None)) -> di
                 if confirmed != 30:
                     raise HTTPException(409, f"该队伍尚有评委未确认（{confirmed}/30）")
         if state["group_no"] < state["group_count"]:
-            con.execute("UPDATE event_state SET group_no=group_no+1,attempt_no=1 WHERE id=1")
+            next_group = state["group_no"] + 1
+            con.execute(
+                "UPDATE event_state SET group_no=?,attempt_no=1,current_question_no=1,buzz_winner_team_id=NULL,countdown_end_ms=NULL WHERE id=1",
+                (next_group,),
+            )
+            if phase in (2, 4):
+                draw_questions(con, phase, next_group, 1, group_team_ids(con, phase, next_group))
         else:
             con.execute("UPDATE event_state SET status='pending_settlement' WHERE id=1")
         log_action(con, user["id"], "完成当前组", f"phase={state['current_phase']}; group={state['group_no']}")
@@ -681,7 +744,7 @@ async def draw_current_questions(authorization: str | None = Header(default=None
     with closing(connect()) as con:
         state = read_state(con)
         phase, group_no = state["current_phase"], state["group_no"]
-        if phase not in (2, 3, 4):
+        if phase not in (2, 4):
             raise HTTPException(400, "当前环节不使用题库抽题")
         teams = group_team_ids(con, phase, group_no)
         attempt = current_attempt(con, phase, group_no)
@@ -711,7 +774,7 @@ async def replay_group(payload: dict[str, Any], authorization: str | None = Head
         if not teams:
             raise HTTPException(400, "该组没有参赛队伍")
         attempt = current_attempt(con, phase, group_no) + 1
-        selected = draw_questions(con, phase, group_no, attempt, teams) if phase in (2, 3, 4) else []
+        selected = draw_questions(con, phase, group_no, attempt, teams) if phase in (2, 4) else []
         marks = ",".join("?" for _ in teams)
         con.execute(
             f"UPDATE score_entries SET valid=0 WHERE phase=? AND group_no=? AND team_id IN ({marks}) AND valid=1",
@@ -721,7 +784,7 @@ async def replay_group(payload: dict[str, Any], authorization: str | None = Head
             f"UPDATE judge_scores SET valid=0 WHERE phase=? AND team_id IN ({marks}) AND valid=1",
             [phase, *teams],
         )
-        if selected:
+        if phase in (2, 3, 4):
             con.execute(
                 f"""UPDATE question_assignments SET valid=0 WHERE phase=? AND group_no=? AND team_id IN ({marks})
                     AND valid=1 AND attempt_no<?""",
@@ -751,12 +814,67 @@ def current_questions(authorization: str | None = Header(default=None)) -> dict[
         if team_id:
             query += " AND a.team_id=?"
             params.append(team_id)
+        elif state["current_phase"] in (2, 4):
+            query += " AND a.slot_no=?"
+            params.append(state["current_question_no"])
         query += " ORDER BY a.slot_no"
         rows = [dict(r) for r in con.execute(query, params)]
         if user["role"] in ("player", "projection"):
             for row in rows:
                 row.pop("answer", None)
         return {"questions": rows, "current_question_no": state["current_question_no"]}
+
+
+@app.post("/api/questions/select-tier")
+async def select_tier(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "player")
+    tier = int(payload.get("tier", 0))
+    if tier not in (10, 20, 30):
+        raise HTTPException(400, "请选择10、20或30分档")
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["current_phase"] != 3 or state["status"] != "running":
+            raise HTTPException(409, "当前不在第三环节选题")
+        membership = con.execute(
+            "SELECT group_no FROM phase_participants WHERE phase=3 AND team_id=?",
+            (user["team_id"],),
+        ).fetchone()
+        if not membership or membership["group_no"] != state["group_no"]:
+            raise HTTPException(403, "本队不在当前上场组")
+        attempt = state["attempt_no"]
+        assigned = con.execute(
+            """SELECT 1 FROM question_assignments WHERE phase=3 AND group_no=? AND team_id=?
+               AND attempt_no=? AND valid=1 LIMIT 1""",
+            (state["group_no"], user["team_id"], attempt),
+        ).fetchone()
+        if assigned:
+            raise HTTPException(409, "本队已经选择档位并抽取题目")
+        used = {
+            row["question_id"] for row in con.execute(
+                "SELECT question_id FROM question_assignments WHERE team_id=?",
+                (user["team_id"],),
+            )
+        }
+        candidates = con.execute(
+            "SELECT id FROM questions WHERE phase=3 AND tier=? AND enabled=1 ORDER BY RANDOM()",
+            (tier,),
+        ).fetchall()
+        question_id = next((row["id"] for row in candidates if row["id"] not in used), None)
+        if not question_id:
+            raise HTTPException(409, f"{tier}分档没有该队伍未做过的题")
+        con.execute(
+            """INSERT INTO question_assignments(phase,group_no,attempt_no,team_id,slot_no,question_id)
+               VALUES(3,?,?,?,1,?)""",
+            (state["group_no"], attempt, user["team_id"], question_id),
+        )
+        log_action(con, user["id"], "选手选择风险档位", f"team_id={user['team_id']}; tier={tier}")
+        question = con.execute(
+            "SELECT id,prompt,tier FROM questions WHERE id=?", (question_id,)
+        ).fetchone()
+        con.commit()
+    await broadcast_state()
+    return {"ok": True, "question": dict(question)}
 
 
 @app.post("/api/buzzer/start")
@@ -768,6 +886,15 @@ async def start_buzzer(payload: dict[str, Any], authorization: str | None = Head
         state = read_state(con)
         if state["current_phase"] != 2 or state["status"] != "running":
             raise HTTPException(409, "当前不在第二环节抢答")
+        if state["current_question_no"] > 10:
+            raise HTTPException(409, "本组10道抢答题已完成")
+        question_ready = con.execute(
+            """SELECT 1 FROM question_assignments WHERE phase=2 AND group_no=?
+               AND attempt_no=? AND slot_no=? AND valid=1 LIMIT 1""",
+            (state["group_no"], state["attempt_no"], state["current_question_no"]),
+        ).fetchone()
+        if not question_ready:
+            raise HTTPException(409, "当前抢答题尚未抽取")
         deadline = int(time.time() * 1000) + seconds * 1000
         con.execute(
             "UPDATE event_state SET countdown_end_ms=?,buzz_winner_team_id=NULL WHERE id=1", (deadline,)
@@ -819,7 +946,10 @@ async def buzzer_result(payload: dict[str, Any], authorization: str | None = Hea
                VALUES(2,?,?,?,?,?,?,?,?)""",
             (team_id, state["group_no"], state["attempt_no"], points, "answer", "抢答正确" if correct else "抢答错误", user["id"], int(time.time())),
         )
-        con.execute("UPDATE event_state SET buzz_winner_team_id=NULL,countdown_end_ms=NULL WHERE id=1")
+        con.execute(
+            """UPDATE event_state SET buzz_winner_team_id=NULL,countdown_end_ms=NULL,
+               current_question_no=current_question_no+1 WHERE id=1"""
+        )
         log_action(con, user["id"], "判定抢答", f"team_id={team_id}; points={points}")
         con.commit()
     await broadcast_state()

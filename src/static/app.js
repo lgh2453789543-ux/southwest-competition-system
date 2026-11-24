@@ -353,7 +353,7 @@ function renderQuickOperations(state) {
       '<div class="progress-track"><div id="phase1-progress" class="progress-fill" style="width:0"></div></div>' +
       '<p class="section-spaced">将慢养站导出的成绩逐个录入或批量导入。每队三人齐全后计算平均分。</p>' +
       '<form id="phase1-form" class="inline-form">' +
-      '<div class="field full"><label for="player-select">选手</label><select id="player-select" class="select" required></select></div>' +
+      '<div class="field full"><label for="player-select">按队伍和成员序号选择选手</label><select id="player-select" class="select" required></select></div>' +
       '<div class="field"><label for="player-score">个人得分 / 100</label><input id="player-score" class="input" type="number" min="0" max="100" step="0.01" required></div>' +
       '<button class="button button-primary" type="submit" disabled>保存成绩</button></form>' +
       '<form id="phase1-import-form" class="inline-form section-spaced">' +
@@ -547,8 +547,9 @@ async function loadPlayersIntoSelect() {
     const scored = players.filter(function (player) { return player.phase1_score != null; });
     const scoreInput = form.querySelector("#player-score");
     select.innerHTML = pending.concat(scored).map(function (player) {
-      return '<option value="' + player.id + '">' + escapeHtml(player.team_name) + " · " +
-        escapeHtml(player.name) + "（" + player.member_no + "） · " + (player.phase1_score == null ? "未录分" : "已录 " + scoreText(player.phase1_score)) + "</option>";
+      return '<option value="' + player.id + '">队伍' + String(player.team_no).padStart(2, "0") + " · " +
+        escapeHtml(player.team_name) + " · 成员" + player.member_no + " · " + escapeHtml(player.name) + " · " +
+        (player.phase1_score == null ? "未录分" : "已录 " + scoreText(player.phase1_score)) + "</option>";
     }).join("");
     select.addEventListener("change", function () {
       const player = players.find(function (item) { return item.id === Number(select.value); });
@@ -1044,11 +1045,16 @@ function projectionTeamCards(teams, phase) {
     const members = (team.players || []).map(function (player) { return escapeHtml(player.name); }).join(" · ");
     const status = team.qualification_status
       ? '<span class="projection-team-status">' + escapeHtml(team.qualification_status) + "</span>" : "";
+    const scoreMarkup = phase === 1
+      ? '<div class="projection-team-scores is-final"><div><span>队伍最终得分（三人平均）</span><strong' +
+        (current == null ? ' class="score-pending"' : "") + ">" +
+        (current == null ? "待录完三人分数" : scoreText(current)) + "</strong></div></div>"
+      : '<div class="projection-team-scores"><div><span>' + currentLabel + '</span><strong>' + scoreText(current) +
+        '</strong></div><div><span>' + totalLabel + '</span><strong>' + scoreText(total) + "</strong></div></div>";
     return '<article class="projection-team-card' + (index < 3 ? " is-top-rank" : "") + '"><header class="projection-team-heading"><span class="projection-rank">' +
       String(index + 1).padStart(2, "0") + '</span><strong title="' + escapeHtml(team.name) + '">' + escapeHtml(team.name) + "</strong>" + status +
       '</header><p class="projection-member-names" title="' + members + '">' + (members || "选手信息待导入") +
-      '</p><div class="projection-team-scores"><div><span>' + currentLabel + '</span><strong>' + scoreText(current) +
-      '</strong></div><div><span>' + totalLabel + '</span><strong>' + scoreText(total) + "</strong></div></div></article>";
+      "</p>" + scoreMarkup + "</article>";
   }).join("");
 }
 

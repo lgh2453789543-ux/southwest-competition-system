@@ -321,8 +321,11 @@ body.projection-mode { width: 100%; height: 100dvh; overflow: hidden; background
 .projection-member-names { overflow: hidden; margin: 0 0 0 30px; color: #aab8ca; text-overflow: ellipsis; white-space: nowrap; font-size: clamp(9px,.68vw,11px); line-height: 13px; }
 .projection-team-scores { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin-left: 30px; }
 .projection-team-scores > div { min-width: 0; display: flex; align-items: baseline; gap: 5px; }
+.projection-team-scores.is-final > div { width: 100%; justify-content: space-between; }
 .projection-team-scores span { color: #94a3b8; font-size: clamp(8px,.58vw,10px); white-space: nowrap; }
 .projection-team-scores strong { color: #f8fafc; font-size: clamp(14px,1.2vw,20px); line-height: 1; font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.projection-team-scores.is-final strong.score-pending { color: #fbbf24; font-size: clamp(9px,.7vw,12px); font-weight: 600; }
+.projection-team-scores.is-final strong:not(.score-pending) { font-size: clamp(16px,1.4vw,22px); }
 .projection-team-scores > div:first-child strong { color: #7dd3fc; }
 .projection-fullscreen { position: fixed; z-index: 30; right: 16px; bottom: 14px; width: 48px; height: 48px; display: grid; place-items: center; border: 1px solid #475569; border-radius: 50%; color: #f8fafc; background: rgba(30,41,59,.96); box-shadow: 0 8px 24px rgba(0,0,0,.28); }
 .projection-fullscreen:hover { border-color: #93c5fd; background: #26364d; }

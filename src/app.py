@@ -15,9 +15,10 @@ from contextlib import closing
 from io import StringIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -633,7 +634,8 @@ def list_accounts(authorization: str | None = Header(default=None)) -> dict[str,
     require_role(user, "developer")
     with closing(connect()) as con:
         rows = con.execute(
-            """SELECT u.id,u.username,u.role,u.enabled,t.team_no,t.name AS team_name,p.name AS player_name
+            """SELECT u.id,u.username,u.role,u.enabled,t.team_no,t.name AS team_name,
+                      p.member_no,p.name AS player_name
                FROM users u LEFT JOIN teams t ON t.id=u.team_id
                LEFT JOIN players p ON p.id=u.player_id ORDER BY u.role,u.username"""
         ).fetchall()
@@ -658,6 +660,10 @@ def create_account(payload: dict[str, Any], authorization: str | None = Header(d
             player = con.execute("SELECT id,team_id FROM players WHERE id=?", (player_id,)).fetchone()
             if not player:
                 raise HTTPException(400, "选手账号必须关联一名选手")
+            if con.execute(
+                "SELECT 1 FROM users WHERE role='player' AND player_id=?", (player_id,)
+            ).fetchone():
+                raise HTTPException(409, "该选手已有账号；如需修改账号或密码，请重新导入选手账号 CSV")
             team_id = player["team_id"]
         try:
             con.execute(
@@ -706,6 +712,169 @@ def provision_player_accounts(authorization: str | None = Header(default=None)) 
         log_action(con, user["id"], "批量创建选手账号", f"created={len(credentials)}")
         con.commit()
     return {"created": len(credentials), "credentials": credentials}
+
+
+@app.get("/api/accounts/player-template")
+def player_account_template(authorization: str | None = Header(default=None)) -> Response:
+    user = user_from_header(authorization)
+    require_role(user, "developer")
+    with closing(connect()) as con:
+        players = con.execute(
+            """SELECT t.team_no,t.name AS team_name,p.member_no
+               FROM players p JOIN teams t ON t.id=p.team_id
+               ORDER BY t.team_no,p.member_no"""
+        ).fetchall()
+    if len(players) != 114:
+        raise HTTPException(409, "请先导入完整名单：38支队伍、114名选手")
+    if len({row["team_name"] for row in players}) != 38:
+        raise HTTPException(409, "队伍名称存在重复，无法按队伍名称和成员序号生成账号模板")
+    members_by_team: dict[int, list[int]] = {}
+    for row in players:
+        members_by_team.setdefault(int(row["team_no"]), []).append(int(row["member_no"]))
+    if set(members_by_team) != set(range(1, 39)) or any(sorted(numbers) != [1, 2, 3] for numbers in members_by_team.values()):
+        raise HTTPException(409, "正式名单须为38支队伍、每队成员序号1至3各一名")
+
+    output = StringIO(newline="")
+    writer = csv.writer(output, lineterminator="\r\n")
+    writer.writerow(("队伍名称", "成员序号", "成员账号", "账号密码"))
+    writer.writerows((row["team_name"], row["member_no"], "", "") for row in players)
+    filename = quote("队伍选手账号模板.csv")
+    return Response(
+        content="\ufeff" + output.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}", "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/accounts/import-players")
+def import_player_accounts(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, int]:
+    actor = user_from_header(authorization)
+    require_role(actor, "developer")
+    csv_text = payload.get("csv")
+    if not isinstance(csv_text, str) or not csv_text.strip() or len(csv_text) > 200_000:
+        raise HTTPException(400, "请选择有效的选手账号 CSV 文件")
+
+    required_columns = ("队伍名称", "成员序号", "成员账号", "账号密码")
+    imported: list[dict[str, Any]] = []
+    seen_members: set[tuple[str, int]] = set()
+    seen_usernames: set[str] = set()
+    try:
+        reader = csv.DictReader(StringIO(csv_text.lstrip("\ufeff"), newline=""), strict=True)
+        headers = [str(value).strip() if value is not None else "" for value in (reader.fieldnames or [])]
+        if len(headers) != 4 or len(set(headers)) != 4 or set(headers) != set(required_columns):
+            raise HTTPException(400, "CSV表头须为：队伍名称、成员序号、成员账号、账号密码")
+        reader.fieldnames = headers
+        for row in reader:
+            line = reader.line_num
+            if None in row or any(row.get(column) is None for column in required_columns):
+                raise HTTPException(400, f"第{line}行列数与表头不一致")
+            team_name = str(row["队伍名称"]).strip()
+            try:
+                member_no = int(str(row["成员序号"]).strip())
+            except ValueError:
+                raise HTTPException(400, f"第{line}行成员序号须为1、2或3")
+            username = str(row["成员账号"]).strip()
+            password = str(row["账号密码"])
+            if not team_name or member_no not in (1, 2, 3):
+                raise HTTPException(400, f"第{line}行队伍名称或成员序号无效")
+            if not 3 <= len(username) <= 40:
+                raise HTTPException(400, f"第{line}行成员账号长度须为3至40位")
+            if not 8 <= len(password) <= 128:
+                raise HTTPException(400, f"第{line}行账号密码长度须为8至128位")
+            member_key = (team_name, member_no)
+            username_key = username.casefold()
+            if member_key in seen_members:
+                raise HTTPException(400, f"第{line}行队伍成员重复")
+            if username_key in seen_usernames:
+                raise HTTPException(400, f"第{line}行成员账号重复")
+            seen_members.add(member_key)
+            seen_usernames.add(username_key)
+            imported.append({
+                "team_name": team_name,
+                "member_no": member_no,
+                "username": username,
+                "username_key": username_key,
+                "password": password,
+            })
+    except csv.Error:
+        raise HTTPException(400, "CSV格式有误，请使用本系统下载的模板")
+
+    if len(imported) != 114:
+        raise HTTPException(400, f"账号文件须完整包含114名选手，当前为{len(imported)}行")
+
+    created = updated = 0
+    try:
+        with closing(connect()) as con:
+            player_rows = con.execute(
+                """SELECT p.id,p.team_id,p.member_no,t.name AS team_name
+                   FROM players p JOIN teams t ON t.id=p.team_id
+                   ORDER BY t.team_no,p.member_no"""
+            ).fetchall()
+            if len(player_rows) != 114:
+                raise HTTPException(409, "请先导入完整名单：38支队伍、114名选手")
+            if len({row["team_name"] for row in player_rows}) != 38:
+                raise HTTPException(409, "队伍名称存在重复，无法按队伍名称和成员序号识别选手")
+
+            roster = {
+                (row["team_name"], int(row["member_no"])): (int(row["id"]), int(row["team_id"]))
+                for row in con.execute(
+                    """SELECT p.id,p.team_id,p.member_no,t.name AS team_name,t.team_no
+                       FROM players p JOIN teams t ON t.id=p.team_id"""
+                )
+            }
+            if len(roster) != 114 or seen_members != set(roster):
+                raise HTTPException(400, "账号文件中的队伍名称和成员序号须与当前114人正式名单完全一致")
+
+            player_ids = {player_id for player_id, _ in roster.values()}
+            existing_by_player: dict[int, sqlite3.Row] = {}
+            for row in con.execute("SELECT id,username,role,player_id FROM users WHERE role='player' AND player_id IS NOT NULL"):
+                if int(row["player_id"]) not in player_ids:
+                    continue
+                if int(row["player_id"]) in existing_by_player:
+                    raise HTTPException(409, "检测到选手重复关联多个账号，请先处理重复账号")
+                existing_by_player[int(row["player_id"])] = row
+
+            all_users = con.execute("SELECT id,username FROM users").fetchall()
+            existing_by_username: dict[str, list[sqlite3.Row]] = {}
+            for row in all_users:
+                existing_by_username.setdefault(str(row["username"]).casefold(), []).append(row)
+
+            for item in imported:
+                player_id, team_id = roster[(item["team_name"], item["member_no"])]
+                item["player_id"] = player_id
+                item["team_id"] = team_id
+                current = existing_by_player.get(player_id)
+                for collision in existing_by_username.get(item["username_key"], []):
+                    if current is None or int(collision["id"]) != int(current["id"]):
+                        raise HTTPException(409, f"成员账号已被其他账号使用：{item['username']}")
+                item["password_hash"] = password_hash(item["password"])
+
+            changed_user_ids: list[int] = []
+            for item in imported:
+                current = existing_by_player.get(item["player_id"])
+                if current:
+                    con.execute(
+                        """UPDATE users SET username=?,password_hash=?,team_id=?,enabled=1
+                           WHERE id=?""",
+                        (item["username"], item["password_hash"], item["team_id"], current["id"]),
+                    )
+                    changed_user_ids.append(int(current["id"]))
+                    updated += 1
+                else:
+                    cursor = con.execute(
+                        """INSERT INTO users(username,password_hash,role,team_id,player_id,enabled)
+                           VALUES(?,?,'player',?,?,1)""",
+                        (item["username"], item["password_hash"], item["team_id"], item["player_id"]),
+                    )
+                    changed_user_ids.append(int(cursor.lastrowid))
+                    created += 1
+            if changed_user_ids:
+                con.executemany("DELETE FROM sessions WHERE user_id=?", [(user_id,) for user_id in changed_user_ids])
+            log_action(con, actor["id"], "批量导入选手账号", f"created={created}; updated={updated}")
+            con.commit()
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "账号导入发生冲突，整批未保存；请检查账号名是否重复")
+    return {"created": created, "updated": updated, "total": len(imported)}
 
 
 @app.get("/api/logs")

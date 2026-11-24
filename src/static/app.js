@@ -1092,14 +1092,62 @@ function bindProjectionFullscreen() {
 }
 
 function renderSystem() {
+  const playerAccountImport =
+    '<section class="card section-spaced"><div class="card-header"><div><h2>批量导入选手登录账号</h2><p>先导入正式名单，再下载预填38支队伍和114个成员序号的模板。</p></div><button id="player-account-template" class="button button-secondary" type="button">下载选手账号模板</button></div><div class="card-body"><form id="player-account-import-form" class="inline-form"><div class="field full"><label for="player-account-file">选择已填写的账号 CSV 文件</label><input id="player-account-file" class="input" type="file" accept=".csv,text/csv" required></div><button class="button button-primary" type="submit">校验并导入114个选手账号</button></form><p class="small-note section-spaced">表头为队伍名称、成员序号、成员账号、账号密码。账号须为3至40位，密码须为8至128位。密码只保存哈希值，后台不能找回；请保留填写后的CSV，用于向各队分发账号密码。</p></div></section>';
   const content =
     '<section class="content-grid"><article class="card"><div class="card-header"><div><h2>创建账号</h2><p>开发者可创建裁判、评委、选手和投屏账号。</p></div></div><div class="card-body"><form id="account-form" class="form-grid"><div class="field"><label for="account-username">账号名</label><input id="account-username" class="input" minlength="3" maxlength="40" required></div><div class="field"><label for="account-password">初始密码</label><input id="account-password" class="input" type="password" minlength="8" required></div><div class="field full"><label for="account-role">角色</label><select id="account-role" class="select"><option value="referee">裁判</option><option value="judge">评委</option><option value="player">选手</option><option value="projection">投屏</option></select></div><div id="account-player-field" class="field full is-hidden"><label for="account-player">关联选手</label><select id="account-player" class="select"></select></div><div class="full form-actions"><button class="button button-primary" type="submit">创建账号</button></div></form><div class="toolbar section-spaced"><button id="provision-player-accounts" class="button button-secondary button-small" type="button">批量创建缺失的选手账号</button></div><div id="provision-result"></div></div></article>' +
     '<article class="card"><div class="card-header"><div><h2>账号列表</h2><p>显示账号、角色和选手关联，不显示密码。</p></div></div><div id="account-list" class="card-body"><p class="small-note">正在读取账号…</p></div></article></section>' +
+    playerAccountImport +
     '<section class="card section-spaced"><div class="card-header"><div><h2>操作记录</h2><p>最近100条赛程和成绩操作。</p></div></div><div id="log-list" class="card-body"><p class="small-note">正在读取操作记录…</p></div></section>';
   document.getElementById("main-content").innerHTML = pageHeading("账号与操作记录", "本地开发测试账号与正式账号分别管理。", "") +
     '<section class="card"><div class="card-header"><div><h2>本地测试账号</h2><p>仅开发环境自动创建，正式部署不会使用这些默认账号。</p></div></div><div class="card-body"><div class="warning-box">测试密码统一为 demo123!。新标签页单独登录，登录令牌只保存在当前标签页 sessionStorage。</div><p class="small-note section-spaced">评委：judge01至judge30；选手：player001至player114；裁判：referee；投屏：screen。</p></div></section>' +
     content;
   loadSystemData();
+  const templateButton = document.getElementById("player-account-template");
+  templateButton.addEventListener("click", async function () {
+    const button = this;
+    button.disabled = true;
+    try {
+      const response = await fetch("/api/accounts/player-template", {
+        headers: { Authorization: "Bearer " + token },
+        cache: "no-store"
+      });
+      if (!response.ok) {
+        let payload = {};
+        try { payload = await response.json(); } catch (error) {}
+        if (response.status === 401 && token) clearCurrentSession();
+        throw new Error(payload.detail || "模板下载失败，请稍后重试");
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "队伍选手账号模板.csv";
+      link.click();
+      window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      showToast("选手账号模板已下载", "success");
+    } catch (error) { showToast(error.message, "error"); }
+    finally { button.disabled = false; }
+  });
+  const playerAccountForm = document.getElementById("player-account-import-form");
+  playerAccountForm.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    const file = document.getElementById("player-account-file").files[0];
+    if (!file) return;
+    const button = playerAccountForm.querySelector('button[type="submit"]');
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.textContent = "正在校验并导入…";
+    try {
+      const result = await api("/api/accounts/import-players", {
+        method: "POST",
+        body: JSON.stringify({ csv: await file.text() })
+      });
+      playerAccountForm.reset();
+      await loadSystemData();
+      showToast("账号导入完成：新增" + result.created + "个，更新" + result.updated + "个", "success");
+    } catch (error) { showToast(error.message, "error"); }
+    finally { button.disabled = false; button.textContent = originalText; }
+  });
   document.getElementById("provision-player-accounts").addEventListener("click", async function () {
     const button = this;
     button.disabled = true;
@@ -1110,18 +1158,18 @@ function renderSystem() {
         document.getElementById("provision-result").innerHTML = '<p class="small-note section-spaced">114名选手都已有账号，没有新增。</p>';
       } else {
         const csvEscape = function (value) { return '"' + String(value == null ? "" : value).replace(/"/g, '""') + '"'; };
-        const header = ["username", "password", "team_no", "team_name", "member_no", "player_name"];
+        const header = ["队伍名称", "成员序号", "成员账号", "账号密码"];
         const csv = [header].concat(result.credentials.map(function (item) {
-          return [item.username, item.password, item.team_no, item.team_name, item.member_no, item.player_name];
+          return [item.team_name, item.member_no, item.username, item.password];
         })).map(function (row) { return row.map(csvEscape).join(","); }).join("\r\n");
         const url = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" }));
         const rows = result.credentials.map(function (item) {
-          return "<tr><td>" + escapeHtml(item.username) + "</td><td>" + escapeHtml(item.password) + "</td><td>" +
-            escapeHtml(item.team_name) + " · " + item.member_no + " · " + escapeHtml(item.player_name) + "</td></tr>";
+          return "<tr><td>" + escapeHtml(item.team_name) + " · 成员" + item.member_no + "</td><td>" +
+            escapeHtml(item.username) + "</td><td>" + escapeHtml(item.password) + "</td></tr>";
         }).join("");
         document.getElementById("provision-result").innerHTML = '<div class="success-box section-spaced">新建 ' + result.created +
           ' 个选手账号。初始密码只在本次显示，请立即保存。</div><p class="section-spaced"><a class="button button-secondary button-small" href="' +
-          url + '" download="选手账号初始凭据.csv">下载账号凭据 CSV</a></p><div class="table-wrap"><table><thead><tr><th>账号</th><th>初始密码</th><th>选手</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+          url + '" download="选手账号初始凭据.csv">下载账号凭据 CSV</a></p><div class="table-wrap"><table><thead><tr><th>队伍与成员序号</th><th>成员账号</th><th>账号密码</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
       }
       await loadSystemData();
       showToast("选手账号处理完成", "success");
@@ -1161,7 +1209,8 @@ async function loadSystemData() {
   try {
     const accounts = await api("/api/accounts");
     const rows = accounts.accounts.map(function (account) {
-      const team = account.team_name ? escapeHtml(account.team_name) + " · " + escapeHtml(account.player_name || "") : "—";
+      const team = account.team_name
+        ? escapeHtml(account.team_name) + " · 成员" + account.member_no + " · " + escapeHtml(account.player_name || "") : "—";
       return "<tr><td>" + escapeHtml(account.username) + "</td><td>" + escapeHtml(ROLE_LABELS[account.role] || account.role) +
         "</td><td>" + team + "</td><td>" + (account.enabled ? "启用" : "停用") + "</td></tr>";
     }).join("");

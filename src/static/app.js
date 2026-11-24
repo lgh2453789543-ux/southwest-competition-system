@@ -139,6 +139,7 @@ function connectSocket() {
     if (message.type === "state") {
       currentState = message.payload;
       renderCurrentPage();
+      loadCurrentQuestions();
     }
   });
   socket.addEventListener("close", function () {
@@ -162,6 +163,7 @@ async function refreshState() {
   try {
     currentState = await api("/api/state");
     renderCurrentPage();
+    loadCurrentQuestions();
   } catch (error) {
     showToast(error.message, "error");
   }
@@ -191,6 +193,7 @@ function renderMenu() {
       currentMenu = button.dataset.menu;
       renderMenu();
       renderCurrentPage();
+      loadCurrentQuestions();
       document.getElementById("main-content").focus();
     });
   });
@@ -271,7 +274,8 @@ function teamRows(teams, phase) {
     let current = phase === 1 ? team.phase1 : phase === 2 ? team.phase2 : phase === 3 ? team.phase3 :
       phase === 4 ? team.phase4 : team.judge_average;
     return '<tr><td class="rank-cell">' + (index + 1) + '</td><td class="team-cell"><strong>' +
-      escapeHtml(team.name) + '</strong><small>' + members + '</small></td><td>' +
+      escapeHtml(team.name) + (team.qualification_status ? ' <span class="muted-tag">' + escapeHtml(team.qualification_status) + "</span>" : "") +
+      '</strong><small>' + members + '</small></td><td>' +
       scoreText(current) + '</td><td>' + scoreText(team.prelim_total) + '</td><td>' +
       scoreText(team.stage1_points) + '</td><td>' + scoreText(team.stage2_points) +
       '</td><td class="score-cell score-total">' + scoreText(team.final_total) + "</td></tr>";
@@ -303,7 +307,6 @@ function renderOverview() {
   html += '<aside class="ops-stack">' + renderQuickOperations(state) + "</aside></div>";
   document.getElementById("main-content").innerHTML = html;
   bindPhaseControls();
-  bindQuickOperations();
 }
 
 function phaseControls(state) {
@@ -320,15 +323,16 @@ function phaseControls(state) {
 function renderQuickOperations(state) {
   let html = '<section class="card"><div class="card-header"><div><h2>裁判操作</h2><p>关键动作会记录操作人和时间</p></div></div><div class="card-body"><div class="ops-stack">';
   if (state.current_phase === 2 && state.status === "running") {
-    html += '<div class="operation-box"><h3>抢答控制</h3><p>倒计时结束前点击无效；同组仅第一位选手获得答题机会。</p><div class="toolbar"><button class="button button-primary" data-action="buzzer-start">开始3秒倒计时</button><span id="countdown" class="status-tag"></span></div>';
-    if (state.buzz_winner_team_id) html += '<p class="success-box">队伍已抢到答题权。裁判判定后将直接加10分或扣10分。</p><div class="toolbar"><button class="button button-secondary" data-action="buzz-correct">回答正确 +10</button><button class="button button-danger" data-action="buzz-wrong">回答错误 −10</button></div>';
+    html += '<div class="operation-box"><h3>抢答控制 · 第 ' + state.current_question_no + ' / 10 题</h3><p>倒计时结束前点击无效；同组仅第一位选手获得答题机会。</p><div id="active-question" class="question-display"></div><div class="toolbar"><button class="button button-primary" data-action="buzzer-start">开始3秒倒计时</button><span id="countdown" class="status-tag"></span></div>';
+    if (state.buzz_winner_team_id) html += '<p class="success-box">抢答成功：' + escapeHtml(currentState.buzz_winner ? currentState.buzz_winner.team_name : "队伍") + " · " + escapeHtml(currentState.buzz_winner ? currentState.buzz_winner.player_name : "选手") + '。裁判判定后直接计入队伍总分。</p><div class="toolbar"><button class="button button-secondary" data-action="buzz-correct">回答正确 +10</button><button class="button button-danger" data-action="buzz-wrong">回答错误 −10</button></div>';
+    else html += '<div class="toolbar"><button class="button button-quiet button-small" data-action="buzzer-skip">无人抢答，跳过本题</button></div>';
     html += "</div>";
   }
   if (state.current_phase === 1 && state.status === "running") {
     html += '<div class="operation-box"><h3>录入第一环节个人分</h3><p>录入三位选手分数，系统自动计算队伍平均分。</p><form id="phase1-form" class="inline-form"><div class="field full"><label for="player-select">选手</label><select id="player-select" class="select" required></select></div><div class="field"><label for="player-score">个人得分 / 100</label><input id="player-score" class="input" type="number" min="0" max="100" step="0.01" required></div><button class="button button-primary" type="submit">保存成绩</button></form></div>';
   }
   if (state.current_phase === 3 && state.status === "running") {
-    html += '<div class="operation-box"><h3>第三环节计分</h3><p>正确加所选档位分，错误扣所选档位分，直接计入队伍总分。</p><form id="phase3-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>判定结果</label><select id="score-result" class="select"><option value="correct">正确</option><option value="wrong">错误</option></select></div><div class="field"><label>档位</label><select id="score-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
+    html += '<div class="operation-box"><h3>第三环节计分</h3><p>队伍选档抽题后，答对加所选档位分，答错扣所选档位分。</p><form id="phase3-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>判定结果</label><select id="score-result" class="select"><option value="correct">正确</option><option value="wrong">错误</option></select></div><div class="field"><label>档位</label><select id="score-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
   }
   if (state.current_phase === 4 && state.status === "running") {
     html += '<div class="operation-box"><h3>复活赛计分</h3><p>单独记录环节分，前两名复活；分数不加入前三环节累计。</p><form id="phase4-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>复活赛得分</label><input id="revival-score" class="input" type="number" step="0.01" required></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
@@ -355,6 +359,7 @@ function bindPhaseControls() {
         if (action === "buzzer-start") await api("/api/buzzer/start", { method: "POST", body: JSON.stringify({ seconds: 3 }) });
         if (action === "buzz-correct") await api("/api/buzzer/result", { method: "POST", body: JSON.stringify({ correct: true }) });
         if (action === "buzz-wrong") await api("/api/buzzer/result", { method: "POST", body: JSON.stringify({ correct: false }) });
+        if (action === "buzzer-skip") await api("/api/buzzer/skip", { method: "POST" });
         if (action === "replay") await api("/api/phase/replay", { method: "POST", body: JSON.stringify({}) });
         if (action === "draw") await api("/api/questions/draw", { method: "POST" });
         await refreshState();
@@ -365,7 +370,7 @@ function bindPhaseControls() {
     });
   });
   const start = document.querySelector("[data-action='buzzer-start']");
-  if (start && currentState.state.countdown_end_ms) tickCountdown();
+  if (start && currentState.state.countdown_end_ms) tickCountdown("countdown");
   bindScoreForms();
 }
 
@@ -432,13 +437,14 @@ async function loadPlayersIntoSelect() {
 function populateTeamSelect() {
   const select = document.getElementById("score-team");
   if (!select || !currentState) return;
-  select.innerHTML = currentState.teams.map(function (team) {
+  const currentGroup = new Set(currentState.active_group_ids || []);
+  select.innerHTML = currentState.teams.filter(function (team) { return currentGroup.has(team.id); }).map(function (team) {
     return '<option value="' + team.id + '">' + escapeHtml(team.name) + "</option>";
   }).join("");
 }
 
-function tickCountdown() {
-  const target = document.getElementById("countdown");
+function tickCountdown(targetId) {
+  const target = document.getElementById(targetId || "countdown");
   if (!target || !currentState || !currentState.state.countdown_end_ms) return;
   function draw() {
     const remaining = Math.max(0, currentState.state.countdown_end_ms - Date.now());
@@ -508,22 +514,59 @@ function renderScores() {
 async function renderTeams() {
   const container = document.getElementById("main-content");
   container.innerHTML = pageHeading("队伍与选手", "管理台账包含38支队伍和114名选手。", "") +
-    '<section class="card"><div class="card-header"><div><h2>选手名册</h2><p>当前数据库使用示例队伍名称，正式名单可在后续导入。</p></div></div><div class="card-body"><p class="small-note">正在读取选手名单…</p></div></section>';
+    '<section class="card"><div class="card-header"><div><h2>选手名册</h2><p>正式名单导入后，测试账号会继续关联到对应队员。</p></div></div><div class="card-body"><p class="small-note">正在读取选手名单…</p></div></section>';
   try {
     const result = await api("/api/players");
     const rows = result.players.map(function (player) {
       return "<tr><td>" + player.team_no + "</td><td>" + escapeHtml(player.team_name) + "</td><td>" +
         player.member_no + "</td><td>" + escapeHtml(player.name) + "</td></tr>";
     }).join("");
+    const importForm = currentUser.role === "developer"
+      ? '<section class="card section-spaced"><div class="card-header"><div><h2>导入正式名单</h2><p>CSV列：team_no、team_name、member_no、player_name；每队3人。</p></div></div><div class="card-body"><form id="roster-form" class="inline-form"><div class="field full"><label for="roster-file">选择 UTF-8 CSV 文件</label><input id="roster-file" class="input" type="file" accept=\".csv,text/csv\" required></div><button class="button button-primary" type="submit">校验并导入114名选手</button></form><p class="small-note">导入前系统校验38队、每队3人和成员序号，不完整时整批拒绝。</p></div></section>'
+      : "";
     container.innerHTML = pageHeading("队伍与选手", "管理台账包含38支队伍和114名选手。", "") +
       '<section class="card"><div class="card-header"><div><h2>选手名册</h2><p>当前为本地测试占位名单，正式参赛名单待导入。</p></div><span class="status-tag">' +
       result.players.length + " 名选手</span></div><div class=\"card-body\"><div class=\"search-row\"><input id=\"team-search\" class=\"input\" placeholder=\"搜索队伍或选手\" aria-label=\"搜索队伍或选手\"></div><div class=\"table-wrap\"><table><thead><tr><th>队号</th><th>队伍</th><th>成员序号</th><th>选手姓名</th></tr></thead><tbody id=\"player-rows\">" +
-      rows + "</tbody></table></div></div></section>";
+      rows + "</tbody></table></div></div></section>" + importForm;
     document.getElementById("team-search").addEventListener("input", function () {
       const query = this.value.trim().toLowerCase();
       document.querySelectorAll("#player-rows tr").forEach(function (row) {
         row.hidden = !row.textContent.toLowerCase().includes(query);
       });
+    });
+    const importFormElement = document.getElementById("roster-form");
+    if (importFormElement) importFormElement.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const file = document.getElementById("roster-file").files[0];
+      if (!file) return;
+      const text = await file.text();
+      const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(function (line) { return line.trim(); });
+      const header = lines.shift().split(",").map(function (cell) { return cell.trim().toLowerCase(); });
+      const index = {
+        team_no: header.indexOf("team_no"),
+        team_name: header.indexOf("team_name"),
+        member_no: header.indexOf("member_no"),
+        player_name: header.indexOf("player_name")
+      };
+      if (Object.values(index).some(function (value) { return value < 0; })) {
+        showToast("CSV表头应为 team_no,team_name,member_no,player_name", "error");
+        return;
+      }
+      const parsed = lines.map(function (line) {
+        const cells = line.split(",");
+        return {
+          team_no: cells[index.team_no],
+          team_name: cells[index.team_name],
+          member_no: cells[index.member_no],
+          player_name: cells[index.player_name]
+        };
+      });
+      try {
+        await api("/api/roster/import", { method: "POST", body: JSON.stringify({ rows: parsed }) });
+        showToast("正式名单已导入", "success");
+        await refreshState();
+        await renderTeams();
+      } catch (error) { showToast(error.message, "error"); }
     });
   } catch (error) { showToast(error.message, "error"); }
 }
@@ -532,7 +575,10 @@ async function renderQuestions() {
   const canEdit = currentUser.role === "developer";
   const phaseOptions = '<option value="2">第二环节 · 抢答</option><option value="3">第三环节 · 风险选题</option><option value="4">第四环节 · 复活赛</option>';
   let html = pageHeading("题库与重赛", "重赛时排除本次参赛队伍以前做过的题，其他队伍用过的题仍可抽取。", "");
-  html += '<section class="content-grid"><article class="card"><div class="card-header"><div><h2>当前组题目</h2><p>开发者维护题库，裁判负责抽题和重赛。</p></div><button class="button button-secondary button-small" data-action="draw">为当前组抽题</button></div><div id="current-questions" class="card-body"><p class="small-note">正在读取题目…</p></div></article>';
+  const drawAction = [2, 4].includes(currentState.state.current_phase)
+    ? '<button class="button button-secondary button-small" data-action="draw">为当前组抽题</button>'
+    : '<span class="small-note">第三环节由选手选择分档后抽题</span>';
+  html += '<section class="content-grid"><article class="card"><div class="card-header"><div><h2>当前组题目</h2><p>开发者维护题库，裁判负责抽题和重赛。</p></div>' + drawAction + '</div><div id="current-questions" class="card-body"><p class="small-note">正在读取题目…</p></div></article>';
   html += '<article class="card"><div class="card-header"><div><h2>题库录入</h2><p>' + (canEdit ? "仅开发者可新增题目。" : "当前账号可抽题和重赛，不能修改题库。") + "</p></div></div><div class=\"card-body\">";
   if (canEdit) {
     html += '<form id="question-form" class="form-grid"><div class="field"><label for="question-phase">环节</label><select id="question-phase" class="select">' + phaseOptions + "</select></div><div class=\"field\" id=\"tier-field\"><label for=\"question-tier\">分档</label><select id=\"question-tier\" class=\"select\"><option value=\"10\">10分</option><option value=\"20\">20分</option><option value=\"30\">30分</option></select></div><div class=\"field full\"><label for=\"question-prompt\">题目内容</label><textarea id=\"question-prompt\" class=\"textarea\" rows=\"4\" required placeholder=\"输入题目\"></textarea></div><div class=\"field full\"><label for=\"question-answer\">答案或裁判判定提示</label><input id=\"question-answer\" class=\"input\" placeholder=\"选填\"></div><div class=\"full form-actions\"><button class=\"button button-primary\" type=\"submit\">加入题库</button></div></form>';
@@ -570,20 +616,30 @@ async function renderQuestions() {
 }
 
 async function loadCurrentQuestions() {
-  const target = document.getElementById("current-questions");
-  if (!target) return;
+  const targets = ["current-questions", "active-question", "player-question", "projection-question"]
+    .map(function (id) { return document.getElementById(id); })
+    .filter(Boolean);
+  if (!targets.length) return;
   try {
     const result = await api("/api/questions/current");
     if (!result.questions.length) {
-      target.innerHTML = '<div class="empty-state">当前组还没有抽题。开始比赛前，请先为本组抽题。</div>';
+      const message = currentState.state.current_phase === 3 && currentUser.role === "player"
+        ? '<div class="empty-state">先选择风险分档，系统会为本队抽取一道未做过的题。</div>'
+        : '<div class="empty-state">当前还没有抽题。开始比赛前，请先为本组抽题。</div>';
+      targets.forEach(function (target) { target.innerHTML = message; });
       return;
     }
-    target.innerHTML = '<ol class="question-list">' + result.questions.map(function (question) {
+    const items = result.questions.map(function (question) {
       return "<li><strong>" + escapeHtml(question.slot_no) + ".</strong> " + escapeHtml(question.prompt) +
         (question.tier ? ' <span class=\"status-tag\">' + question.tier + "分档</span>" : "") +
         (question.answer ? '<p class=\"small-note\">答案提示：' + escapeHtml(question.answer) + "</p>" : "") + "</li>";
-    }).join("") + "</ol>";
-  } catch (error) { target.innerHTML = '<div class="warning-box">' + escapeHtml(error.message) + "</div>"; }
+    }).join("");
+    targets.forEach(function (target) {
+      target.innerHTML = '<ol class="question-list">' + items + "</ol>";
+    });
+  } catch (error) {
+    targets.forEach(function (target) { target.innerHTML = '<div class="warning-box">' + escapeHtml(error.message) + "</div>"; });
+  }
 }
 
 async function renderJudges() {
@@ -608,11 +664,16 @@ function renderPlayer() {
   const team = currentState.teams[0];
   const state = currentState.state;
   const active = currentState.active_group_ids.includes(currentUser.team_id);
+  const direct = state.current_phase === 4 && (currentState.qualified_direct_ids || []).includes(currentUser.team_id);
   let action = "";
   if (state.current_phase === 2 && state.status === "running" && active) {
-    action = '<button id="player-buzz" class="button button-primary button-wide buzz-button" type="button">抢答</button><p class="small-note">倒计时结束前点击无效；只有当前分组可以抢答。</p>';
+    action = '<div id="player-question"></div><p id="player-countdown" class="countdown-large" aria-live="polite"></p><button id="player-buzz" class="button button-primary button-wide buzz-button" type="button">抢答</button><p class="small-note">倒计时结束前点击无效；只有当前分组可以抢答。</p>';
+  } else if (state.current_phase === 3 && state.status === "running" && active) {
+    action = '<div id="player-question"></div><p class="small-note">选择档位后系统会抽取本队未做过的题。</p><div class="toolbar"><button class="button button-secondary" data-tier="10">选择10分</button><button class="button button-secondary" data-tier="20">选择20分</button><button class="button button-secondary" data-tier="30">选择30分</button></div>';
   } else if (state.status === "pending_settlement") {
     action = '<div class="warning-box">当前环节等待裁判确认结算，选手端暂不能进入下一环节。</div>';
+  } else if (direct) {
+    action = '<div class="success-box">本队已直通第五环节，等待复活赛结束。</div>';
   } else if (!active) {
     action = '<div class="warning-box">本队不在当前上场组。页面会随裁判推进自动更新。</div>';
   }
@@ -626,6 +687,7 @@ function renderPlayer() {
     escapeHtml(currentState.phase_name) + '</h2><p>当前状态：' + statusText(state.status) + "</p></div>" + action +
     '<div class="player-stages">' + phaseStrip(state) + "</div></section>";
   const buzz = document.getElementById("player-buzz");
+  tickCountdown("player-countdown");
   if (buzz) buzz.addEventListener("click", async function () {
     buzz.disabled = true;
     try {
@@ -633,6 +695,24 @@ function renderPlayer() {
       showToast(result.message, result.accepted ? "success" : "");
     } catch (error) { showToast(error.message, "error"); }
     window.setTimeout(function () { buzz.disabled = false; }, 450);
+  });
+  document.querySelectorAll("[data-tier]").forEach(function (button) {
+    button.addEventListener("click", async function () {
+      document.querySelectorAll("[data-tier]").forEach(function (node) { node.disabled = true; });
+      try {
+        const result = await api("/api/questions/select-tier", {
+          method: "POST",
+          body: JSON.stringify({ tier: Number(button.dataset.tier) })
+        });
+        const target = document.getElementById("player-question");
+        if (target) target.innerHTML = '<div class="question-display"><span class="status-tag">' + result.question.tier +
+          "分档</span><p>" + escapeHtml(result.question.prompt) + "</p></div>";
+        showToast("题目已抽取", "success");
+      } catch (error) {
+        document.querySelectorAll("[data-tier]").forEach(function (node) { node.disabled = false; });
+        showToast(error.message, "error");
+      }
+    });
   });
 }
 
@@ -683,8 +763,13 @@ function renderProjection() {
   document.getElementById("main-content").innerHTML =
     '<section class="projection-view"><header class="projection-header"><div><p class="eyebrow">SOUTHWEST REGIONAL COMPETITION</p><h1>' +
     escapeHtml(data.phase_name) + '</h1><p>第 ' + state.group_no + " / " + state.group_count + " 组 · " +
-    statusText(state.status) + '</p></div><div class="projection-score">' + data.total_teams + " 支参赛队伍</div></header>" +
-    '<div class="projection-body">' + scoreTable(data.teams, state.current_phase) + "</div></section>";
+    statusText(state.status) + '</p></div><div class="projection-meta"><span class="projection-score">' + data.total_teams +
+    " 支仍参赛队伍</span><span id=\"projection-countdown\" class=\"countdown-large\"></span></div></header>" +
+    (data.buzz_winner ? '<div class="projection-winner"><strong>抢答成功</strong><span>' +
+      escapeHtml(data.buzz_winner.team_name) + " · " + escapeHtml(data.buzz_winner.player_name) + "</span></div>" : "") +
+    '<div id="projection-question" class="projection-question"></div><div class="projection-body">' +
+    scoreTable(data.teams, state.current_phase) + "</div></section>";
+  tickCountdown("projection-countdown");
 }
 
 async function bindQuickOperations() {
@@ -695,9 +780,61 @@ async function bindQuickOperations() {
 }
 
 function renderSystem() {
-  const role = currentUser.role;
-  const content = '<section class="card"><div class="card-header"><div><h2>本地测试账号</h2><p>只在开发环境自动创建，正式部署不提供这些默认账号。</p></div></div><div class="card-body"><div class="warning-box">测试密码统一为 demo123!。请在多个新标签页分别登录不同角色；登录令牌存放于各自标签页的 sessionStorage，不使用共享 Cookie 或 localStorage。</div><div class="table-wrap section-spaced"><table><thead><tr><th>角色</th><th>账号</th><th>测试用途</th></tr></thead><tbody><tr><td>开发者</td><td>admin</td><td>全量后台菜单与系统权限</td></tr><tr><td>裁判</td><td>referee</td><td>赛程控制、成绩修正、结算</td></tr><tr><td>评委</td><td>judge01 至 judge30</td><td>第五环节四项评分</td></tr><tr><td>选手</td><td>player001 至 player114</td><td>对应队伍和成员的选手端</td></tr><tr><td>投屏</td><td>screen</td><td>只读显示当前参赛队伍</td></tr></tbody></table></div><p class="small-note">当前登录：' + escapeHtml(role) + "。当前为本地开发数据，队伍和选手姓名是占位值。</p></div></section>";
-  document.getElementById("main-content").innerHTML = pageHeading("账号与运行说明", "当前版本用于本地流程测试。", "") + content;
+  const content = '<section class="content-grid"><article class="card"><div class="card-header"><div><h2>创建账号</h2><p>开发者可创建裁判、评委、选手和投屏账号。</p></div></div><div class="card-body"><form id="account-form" class="form-grid"><div class="field"><label for="account-username">账号名</label><input id="account-username" class="input" minlength="3" maxlength="40" required></div><div class="field"><label for="account-password">初始密码</label><input id="account-password" class="input" type="password" minlength="8" required></div><div class="field full"><label for="account-role">角色</label><select id="account-role" class="select"><option value="referee">裁判</option><option value="judge">评委</option><option value="player">选手</option><option value="projection">投屏</option></select></div><div id="account-player-field" class="field full is-hidden"><label for="account-player">关联选手</label><select id="account-player" class="select"></select></div><div class="full form-actions"><button class="button button-primary" type="submit">创建账号</button></div></form></div></article>';
+  document.getElementById("main-content").innerHTML = pageHeading("账号与操作记录", "本地开发测试账号与正式账号分别管理。", "") +
+    '<section class="card"><div class="card-header"><div><h2>本地测试账号</h2><p>仅开发环境自动创建，正式部署不会使用这些默认账号。</p></div></div><div class="card-body"><div class="warning-box">测试密码统一为 demo123!。新标签页单独登录，登录令牌只保存在当前标签页 sessionStorage。</div><p class="small-note section-spaced">评委：judge01至judge30；选手：player001至player114；裁判：referee；投屏：screen。</p></div></section>' +
+    '<section class="card section-spaced"><div class="card-header"><div><h2>账号列表</h2><p>仅显示账号和角色，不显示密码。</p></div></div><div id="account-list" class="card-body"><p class="small-note">正在读取账号…</p></div></section>' +
+    content +
+    '</article><article class="card"><div class="card-header"><div><h2>操作记录</h2><p>最近100条赛程和成绩操作。</p></div></div><div id="log-list" class="card-body"><p class="small-note">正在读取操作记录…</p></div></article></section>';
+  loadSystemData();
+  const roleSelect = document.getElementById("account-role");
+  roleSelect.addEventListener("change", async function () {
+    const playerField = document.getElementById("account-player-field");
+    playerField.classList.toggle("is-hidden", this.value !== "player");
+    if (this.value === "player") {
+      const result = await api("/api/players");
+      document.getElementById("account-player").innerHTML = result.players.map(function (player) {
+        return '<option value="' + player.id + '">' + escapeHtml(player.team_name) + " · " + escapeHtml(player.name) + "</option>";
+      }).join("");
+    }
+  });
+  document.getElementById("account-form").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    const payload = {
+      username: document.getElementById("account-username").value,
+      password: document.getElementById("account-password").value,
+      role: roleSelect.value
+    };
+    if (payload.role === "player") payload.player_id = Number(document.getElementById("account-player").value);
+    try {
+      await api("/api/accounts", { method: "POST", body: JSON.stringify(payload) });
+      this.reset();
+      document.getElementById("account-player-field").classList.add("is-hidden");
+      await loadSystemData();
+      showToast("账号已创建", "success");
+    } catch (error) { showToast(error.message, "error"); }
+  });
+}
+
+async function loadSystemData() {
+  try {
+    const accounts = await api("/api/accounts");
+    const rows = accounts.accounts.map(function (account) {
+      const team = account.team_name ? escapeHtml(account.team_name) + " · " + escapeHtml(account.player_name || "") : "—";
+      return "<tr><td>" + escapeHtml(account.username) + "</td><td>" + escapeHtml(ROLE_LABELS[account.role] || account.role) +
+        "</td><td>" + team + "</td><td>" + (account.enabled ? "启用" : "停用") + "</td></tr>";
+    }).join("");
+    document.getElementById("account-list").innerHTML = '<div class="table-wrap"><table><thead><tr><th>账号</th><th>角色</th><th>关联队员</th><th>状态</th></tr></thead><tbody>' +
+      rows + "</tbody></table></div>";
+    const logs = await api("/api/logs");
+    document.getElementById("log-list").innerHTML = logs.logs.length
+      ? '<div class="log-list">' + logs.logs.map(function (entry) {
+        return '<div class="log-item"><strong>' + escapeHtml(entry.action) + '</strong><p>' +
+          escapeHtml(entry.username || "系统") + " · " + escapeHtml(entry.details) +
+          '</p><small>' + new Date(entry.created_at * 1000).toLocaleString("zh-CN") + "</small></div>";
+      }).join("") + "</div>"
+      : '<div class="empty-state">暂无操作记录</div>';
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 function bindGlobalEvents() {

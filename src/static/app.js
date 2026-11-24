@@ -338,10 +338,12 @@ function phaseControls(state) {
         buttons += '<button class="button button-primary" data-action="judge-open">答题结束，开放评分</button>';
       }
       const ready = currentState.judge_confirmed_count === 30;
-      const nextLabel = state.group_no === state.group_count ? "本队评分完成" : "本队评分完成 / 下一队";
+      const nextLabel = currentState.active_replay?.scope === "team" ? "完成队伍重赛"
+        : state.group_no === state.group_count ? "本队评分完成" : "本队评分完成 / 下一队";
       buttons += '<button class="button button-secondary" data-action="complete-group"' + (ready ? "" : " disabled") + ">" + nextLabel + "</button>";
     } else {
-      const label = state.current_phase === 1 ? "完成录分" : "本组完成 / 下一组";
+      const label = currentState.active_replay?.scope === "team" ? "完成队伍重赛"
+        : state.current_phase === 1 ? "完成录分" : "本组完成 / 下一组";
       buttons += '<button class="button button-secondary" data-action="complete-group">' + label + "</button>";
     }
   }
@@ -384,7 +386,7 @@ function renderQuickOperations(state) {
       '<p class="small-note section-spaced">保留队伍编号和成员序号，填写“个人得分”列。空白成绩跳过，填写的分数覆盖对应选手的已录成绩。</p></div>';
   }
   if (state.current_phase === 3 && state.status === "running") {
-    html += '<div class="operation-box"><h3>第三环节计分</h3><p>答对加档位分，答错扣档位分；未作答记0分，不阻塞后续队伍。</p><form id="phase3-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>判定结果</label><select id="score-result" class="select"><option value="correct">正确</option><option value="wrong">错误</option><option value="unanswered">未作答</option></select></div><div class="field"><label>档位</label><select id="score-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
+    html += '<div class="operation-box"><h3>第三环节计分</h3><p>答对加档位分，答错或未答均扣所选档位分，不阻塞后续队伍。</p><form id="phase3-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>判定结果</label><select id="score-result" class="select"><option value="correct">正确</option><option value="wrong">错误</option><option value="unanswered">未作答</option></select></div><div class="field"><label>档位</label><select id="score-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
   }
   if (state.current_phase === 4 && state.status === "running") {
     html += '<div class="operation-box"><h3>复活赛计分</h3><p>单独记录12题答对题数，前两名复活；分数不加入前三环节累计。</p><form id="phase4-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>答对题数 / 12</label><input id="revival-score" class="input" type="number" min="0" max="12" step="1" required></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
@@ -404,11 +406,22 @@ function renderQuickOperations(state) {
     html += '<div class="operation-box"><h3>' + adjustTitle + '</h3><p>' + adjustHint + '</p><form id="adjust-form" class="inline-form"><div class="field"><label>队伍</label><select id="adjust-team" class="select" required></select></div><div class="field"><label>分数变化</label><input id="adjust-value" class="input" type="number" step="0.01" required placeholder="例如 +1 或 -1"></div><div class="field full"><label>修正原因</label><input id="adjust-note" class="input" maxlength="300" required></div><button class="button button-secondary" type="submit">保存修正</button></form></div>';
   }
   if (state.current_phase >= 2 && state.current_phase <= 5 && ["running", "pending_settlement", "settled"].includes(state.status)) {
-    const groupOptions = Array.from({ length: state.group_count }, function (_, index) {
+    const groupOptions = Array.from({ length: state.group_no }, function (_, index) {
       const groupNo = index + 1;
       return '<option value="' + groupNo + '"' + (groupNo === state.group_no ? " selected" : "") + ">第 " + groupNo + " 组</option>";
     }).join("");
-    html += '<div class="operation-box"><h3>重赛与恢复</h3><p>新题会排除该组队伍此前做过的题；原成绩保留，可恢复重赛前结果。</p><div class="field"><label for="replay-group">选择组</label><select id="replay-group" class="select">' + groupOptions + '</select></div><div class="toolbar section-spaced"><button class="button button-danger button-small" data-action="replay-group">重赛所选组</button><button class="button button-danger button-small" data-action="replay-phase">重赛本环节</button></div><div class="toolbar section-spaced"><button class="button button-quiet button-small" data-action="restore-group">恢复所选组成绩</button><button class="button button-quiet button-small" data-action="restore-phase">恢复本环节成绩</button></div></div>';
+    const groupsByTeam = currentState.phase_team_groups || {};
+    const eligibleTeams = currentState.teams.filter(function (team) {
+      return Number(groupsByTeam[team.id]) <= state.group_no;
+    });
+    const activeIds = new Set(currentState.active_group_ids || []);
+    const preferredTeamId = (eligibleTeams.find(function (team) { return activeIds.has(team.id); }) || eligibleTeams[0] || {}).id;
+    const teamOptions = eligibleTeams.map(function (team) {
+      const teamGroup = Number(groupsByTeam[team.id]);
+      return '<option value="' + team.id + '"' + (team.id === preferredTeamId ? " selected" : "") + ">第 " +
+        teamGroup + " 组 · " + escapeHtml(team.name) + "</option>";
+    }).join("");
+    html += '<div class="operation-box"><h3>重赛与恢复</h3><p>新题不会重复该队伍此前做过的题；原成绩保留，可恢复重赛前结果。</p><div class="field"><label for="replay-group">选择已上场组</label><select id="replay-group" class="select">' + groupOptions + '</select></div><div class="toolbar section-spaced"><button class="button button-danger button-small" data-action="replay-group">重赛所选组</button><button class="button button-danger button-small" data-action="replay-phase">重赛本环节</button></div><div class="field section-spaced"><label for="replay-team">选择队伍</label><select id="replay-team" class="select">' + teamOptions + '</select></div><div class="toolbar section-spaced"><button class="button button-danger button-small" data-action="replay-team"' + (eligibleTeams.length ? "" : " disabled") + '>重赛所选队伍</button></div><div class="toolbar section-spaced"><button class="button button-quiet button-small" data-action="restore-group">恢复所选组成绩</button><button class="button button-quiet button-small" data-action="restore-phase">恢复本环节成绩</button><button class="button button-quiet button-small" data-action="restore-team"' + (eligibleTeams.length ? "" : " disabled") + '>恢复所选队伍成绩</button></div></div>';
   }
   if (state.status === "settled" && state.current_phase < 5) {
     html += '<div class="operation-box"><h3>环节已结算</h3><p>下一环节尚未开始。进入下一环节前，投屏和选手端仍显示当前结算状态。</p></div>';
@@ -442,23 +455,30 @@ function bindPhaseControls() {
         if (action === "buzz-correct") await api("/api/buzzer/result", { method: "POST", body: JSON.stringify({ correct: true }) });
         if (action === "buzz-wrong") await api("/api/buzzer/result", { method: "POST", body: JSON.stringify({ correct: false }) });
         if (action === "buzzer-skip") await api("/api/buzzer/skip", { method: "POST" });
-        if (["replay-group", "replay-phase"].includes(action)) {
-          const scope = action === "replay-phase" ? "phase" : "group";
+        if (["replay-group", "replay-phase", "replay-team"].includes(action)) {
+          const scope = action === "replay-phase" ? "phase" : action === "replay-team" ? "team" : "group";
           const groupNo = Number(document.getElementById("replay-group").value);
-          const label = scope === "phase" ? "重赛整个环节" : "重赛第 " + groupNo + " 组";
+          const teamId = Number(document.getElementById("replay-team")?.value || 0);
+          const team = eligibleReplayTeam(teamId);
+          const label = scope === "phase" ? "重赛整个环节" : scope === "team"
+            ? "仅重赛" + (team ? team.name : "所选队伍") : "重赛第 " + groupNo + " 组";
           if (!window.confirm(label + "会使该范围当前成绩暂时失效，是否继续？")) return;
           await api("/api/phase/replay", {
             method: "POST",
-            body: JSON.stringify({ scope: scope, group_no: groupNo })
+            body: JSON.stringify({ scope: scope, group_no: groupNo, team_id: scope === "team" ? teamId : undefined })
           });
+          successMessage = label + "已开始";
         }
-        if (["restore-group", "restore-phase"].includes(action)) {
-          const scope = action === "restore-phase" ? "phase" : "group";
+        if (["restore-group", "restore-phase", "restore-team"].includes(action)) {
+          const scope = action === "restore-phase" ? "phase" : action === "restore-team" ? "team" : "group";
           const groupNo = Number(document.getElementById("replay-group").value);
+          const teamId = Number(document.getElementById("replay-team")?.value || 0);
           await api("/api/phase/replay/restore", {
             method: "POST",
-            body: JSON.stringify({ phase: currentState.state.current_phase, scope: scope, group_no: groupNo })
+            body: JSON.stringify({ phase: currentState.state.current_phase, scope: scope, group_no: groupNo,
+              team_id: scope === "team" ? teamId : undefined })
           });
+          successMessage = "已恢复重赛前成绩";
         }
         if (action === "draw") await api("/api/questions/draw", { method: "POST" });
         await refreshState();
@@ -625,6 +645,13 @@ function populateTeamSelect() {
   select.innerHTML = currentState.teams.filter(function (team) { return currentGroup.has(team.id); }).map(function (team) {
     return '<option value="' + team.id + '">' + escapeHtml(team.name) + "</option>";
   }).join("");
+}
+
+function eligibleReplayTeam(teamId) {
+  const team = (currentState.teams || []).find(function (item) { return Number(item.id) === Number(teamId); });
+  if (!team) return null;
+  const groupNo = Number((currentState.phase_team_groups || {})[team.id]);
+  return groupNo > 0 && groupNo <= currentState.state.group_no ? team : null;
 }
 
 async function populateAdjustmentTeamSelect() {
@@ -917,7 +944,15 @@ async function renderJudges() {
 function renderPlayer() {
   const team = currentState.teams[0];
   const state = currentState.state;
+  const currentPlayer = team && (team.players || []).find(function (player) {
+    return Number(player.id) === Number(currentUser.player_id);
+  });
+  const currentAccountMarkup = currentPlayer
+    ? '<div class="player-current-account"><span>当前登录账号对应选手</span><strong>成员' +
+      escapeHtml(currentPlayer.member_no) + " · " + escapeHtml(currentPlayer.name) +
+      '</strong><small>账号：' + escapeHtml(currentUser.username) + "</small></div>" : "";
   const active = currentState.active_group_ids.includes(currentUser.team_id);
+  const completedReplay = (currentState.completed_replay_team_ids || []).includes(Number(currentUser.team_id));
   const direct = state.current_phase === 4 && (currentState.qualified_direct_ids || []).includes(currentUser.team_id);
   const groupInfo = state.current_phase === 2 && currentState.player_group_no
     ? "本队随机分在第 " + currentState.player_group_no + " 组；当前进行第 " + state.group_no + " 组。"
@@ -934,7 +969,12 @@ function renderPlayer() {
   } else if (direct) {
     action = '<div class="success-box">本队已直通第五环节，等待复活赛结束。</div>';
   } else if (!active) {
-    action = '<div class="warning-box">本队不在当前上场组。' + escapeHtml(groupInfo) + ' 页面会随裁判推进自动更新。</div>';
+    const waiting = completedReplay
+      ? "本队已完成单队重赛，当前组由其他队伍继续比赛。"
+      : currentState.active_replay?.scope === "team"
+      ? "本次仅 " + currentState.active_replay.team_name + " 进行单队重赛。"
+      : "本队不在当前上场组。" + groupInfo;
+    action = '<div class="warning-box">' + escapeHtml(waiting) + ' 页面会随裁判推进自动更新。</div>';
   }
   const name = team ? team.name : "未关联队伍";
   const total = team ? team.prelim_total : 0;
@@ -949,7 +989,8 @@ function renderPlayer() {
     '<div><span>比赛总分</span><strong>' + scoreText(team.final_total) + '</strong></div></div>' : "";
   document.getElementById("main-content").innerHTML =
     '<section class="player-card"><p class="eyebrow">选手端 · ' + escapeHtml(currentState.role_name) + '</p><h1>' + escapeHtml(name) +
-    '</h1><p class="player-member">' + (team ? team.players.map(function (p) { return escapeHtml(p.name); }).join(" · ") : "") +
+    '</h1>' + currentAccountMarkup + '<p class="player-member"><span>队伍成员：</span>' +
+    (team ? team.players.map(function (p) { return "成员" + escapeHtml(p.member_no) + " · " + escapeHtml(p.name); }).join("　") : "") +
     '</p><div class="player-score"><span>前三环节累计分</span><strong>' + scoreText(total) +
     '</strong></div><div class="player-stage"><span class="status-tag">第 ' + state.current_phase + " / 5 环节</span><h2>" +
     escapeHtml(currentState.phase_name) + '</h2><p>当前状态：' + statusText(state.status) + "</p></div>" + action +
@@ -1101,6 +1142,11 @@ function renderProjection() {
     ? "第 " + state.group_no + " / " + state.group_count + " 组 · 抢答第 " + Math.min(state.current_question_no, 10) + " / 10 题 · " + statusText(state.status)
     : "第 " + state.group_no + " / " + state.group_count + " 组 · " + statusText(state.status);
   const drawMarkup = projectionDrawMarkup(data.phase_draw);
+  const replayTeam = data.active_replay?.scope === "team"
+    ? (data.teams || []).find(function (team) { return Number(team.id) === Number(data.active_replay.team_id); }) : null;
+  const replayMarkup = replayTeam
+    ? '<div class="projection-replay-banner"><strong>单队重赛</strong><span>' + escapeHtml(replayTeam.name) + " · " +
+      "第 " + data.active_replay.group_no + ' 组</span></div>' : "";
   document.getElementById("main-content").innerHTML =
     '<section class="projection-view"><header class="projection-header"><div><p class="eyebrow">SOUTHWEST REGIONAL COMPETITION</p><h1>' +
     escapeHtml(data.phase_name) + '</h1><p>' + escapeHtml(flowDetail) +
@@ -1109,6 +1155,7 @@ function renderProjection() {
     '<div class="projection-progress">' + phaseStrip(state) + "</div>" +
     (data.buzz_winner ? '<div class="projection-winner"><strong>抢答成功</strong><span>' +
       escapeHtml(data.buzz_winner.team_name) + " · " + escapeHtml(data.buzz_winner.player_name) + "</span></div>" : "") +
+    replayMarkup +
     '<div id="projection-question" class="projection-question"></div><section class="projection-board"><header class="projection-board-header"><div><h2>实时队伍积分</h2><p>按当前成绩排序 · 淘汰队伍不显示</p></div><span>' +
     data.total_teams + " 支队伍</span></header><div class=\"projection-score-grid\">" + projectionTeamCards(data.teams, state.current_phase) +
     '</div></section>' + drawMarkup + '<button id="projection-fullscreen" class="projection-fullscreen" type="button" aria-label="进入全屏" aria-pressed="false" title="进入全屏">' +
@@ -1186,10 +1233,27 @@ function renderSystem() {
     '<article class="card"><div class="card-header"><div><h2>账号列表</h2><p>显示账号、角色和选手关联，不显示密码。</p></div></div><div id="account-list" class="card-body"><p class="small-note">正在读取账号…</p></div></article></section>' +
     playerAccountImport +
     '<section class="card section-spaced"><div class="card-header"><div><h2>操作记录</h2><p>最近100条赛程和成绩操作。</p></div></div><div id="log-list" class="card-body"><p class="small-note">正在读取操作记录…</p></div></section>';
+  const resetPanel = currentUser.role === "developer"
+    ? '<section class="card section-spaced"><div class="card-header"><div><h2>测试操作</h2><p>将比赛进度完整恢复到第一环节之前。</p></div></div><div class="card-body"><div class="warning-box">会清空本场成绩、阶段分、分组、答题记录、评委评分和重赛记录；保留队伍名单、账号和题库。</div><button id="competition-reset" class="button button-danger section-spaced" type="button">重新开始整场比赛</button></div></section>'
+    : "";
   document.getElementById("main-content").innerHTML = pageHeading("账号与操作记录", "本地开发测试账号与正式账号分别管理。", "") +
     '<section class="card"><div class="card-header"><div><h2>本地测试账号</h2><p>仅开发环境自动创建，正式部署不会使用这些默认账号。</p></div></div><div class="card-body"><div class="warning-box">测试密码统一为 demo123!。新标签页单独登录，登录令牌只保存在当前标签页 sessionStorage。</div><p class="small-note section-spaced">评委：judge01至judge30；选手：player001至player114；裁判：referee；投屏：screen。</p></div></section>' +
-    content;
+    content + resetPanel;
   loadSystemData();
+  const resetButton = document.getElementById("competition-reset");
+  if (resetButton) resetButton.addEventListener("click", async function () {
+    if (!window.confirm("重新开始会清空本场全部成绩、分组、答题、评委评分和重赛记录。队伍名单、账号和题库会保留。继续吗？")) return;
+    if (window.prompt("为避免误触，请输入：重置整场比赛") !== "重置整场比赛") return;
+    resetButton.disabled = true;
+    try {
+      await api("/api/competition/reset", { method: "POST" });
+      await refreshState();
+      showToast("比赛已重置到第一环节", "success");
+    } catch (error) {
+      resetButton.disabled = false;
+      showToast(error.message, "error");
+    }
+  });
   const templateButton = document.getElementById("player-account-template");
   templateButton.addEventListener("click", async function () {
     const button = this;

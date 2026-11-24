@@ -146,7 +146,7 @@ def init_db() -> None:
             );
             CREATE TABLE IF NOT EXISTS replay_backups(
                 id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL, scope TEXT NOT NULL,
-                phase INTEGER NOT NULL, group_no INTEGER NOT NULL,
+                phase INTEGER NOT NULL, group_no INTEGER NOT NULL, team_id INTEGER REFERENCES teams(id),
                 from_attempt INTEGER NOT NULL, to_attempt INTEGER NOT NULL,
                 prior_status TEXT NOT NULL, prior_group_no INTEGER NOT NULL,
                 prior_attempt_no INTEGER NOT NULL, prior_current_question_no INTEGER NOT NULL,
@@ -160,6 +160,9 @@ def init_db() -> None:
         question_columns = {row["name"] for row in con.execute("PRAGMA table_info(questions)")}
         if "options" not in question_columns:
             con.execute("ALTER TABLE questions ADD COLUMN options TEXT NOT NULL DEFAULT '[]'")
+        replay_columns = {row["name"] for row in con.execute("PRAGMA table_info(replay_backups)")}
+        if "team_id" not in replay_columns:
+            con.execute("ALTER TABLE replay_backups ADD COLUMN team_id INTEGER REFERENCES teams(id)")
         con.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS unique_player_login ON users(player_id) WHERE role='player' AND player_id IS NOT NULL"
         )
@@ -401,6 +404,47 @@ def active_attempt(con: sqlite3.Connection, phase: int, group_no: int) -> int:
     return max(attempts, default=1)
 
 
+def active_team_attempt(
+    con: sqlite3.Connection, phase: int, group_no: int, team_id: int, fallback: int = 1
+) -> int:
+    attempts = []
+    for table in ("question_assignments", "score_entries"):
+        row = con.execute(
+            f"SELECT MAX(attempt_no) AS value FROM {table} WHERE phase=? AND group_no=? AND team_id=? AND valid=1",
+            (phase, group_no, team_id),
+        ).fetchone()
+        if row and row["value"] is not None:
+            attempts.append(int(row["value"]))
+    if phase == 5:
+        row = con.execute(
+            "SELECT MAX(attempt_no) AS value FROM judge_scores WHERE phase=5 AND team_id=? AND valid=1",
+            (team_id,),
+        ).fetchone()
+        if row and row["value"] is not None:
+            attempts.append(int(row["value"]))
+    return max(attempts, default=fallback)
+
+
+def active_replay_for_group(con: sqlite3.Connection, phase: int, group_no: int) -> sqlite3.Row | None:
+    return con.execute(
+        """SELECT * FROM replay_backups WHERE phase=? AND group_no=?
+           AND completed_at IS NULL AND restored_at IS NULL ORDER BY id DESC LIMIT 1""",
+        (phase, group_no),
+    ).fetchone()
+
+
+def completed_team_replays_for_group(con: sqlite3.Connection, phase: int, group_no: int) -> set[int]:
+    return {
+        int(row["team_id"])
+        for row in con.execute(
+            """SELECT DISTINCT team_id FROM replay_backups WHERE phase=? AND group_no=? AND scope='team'
+               AND prior_status='running' AND prior_group_no=? AND completed_at IS NOT NULL
+               AND restored_at IS NULL AND team_id IS NOT NULL""",
+            (phase, group_no, group_no),
+        )
+    }
+
+
 def group_team_ids(con: sqlite3.Connection, phase: int, group_no: int) -> list[int]:
     if phase == 1:
         return phase_team_ids(con, 1)
@@ -508,6 +552,13 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
                 "SELECT phase,COUNT(*) AS n FROM phase_participants GROUP BY phase"
             )
         }
+        phase_team_groups = {
+            int(row["team_id"]): int(row["group_no"])
+            for row in con.execute(
+                "SELECT team_id,group_no FROM phase_participants WHERE phase=?",
+                (state["current_phase"],),
+            )
+        }
         draw_phase = state["current_phase"] + 1 if state["status"] == "settled" and state["current_phase"] in (1, 2) else None
         phase_draw = None
         if draw_phase:
@@ -544,7 +595,28 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
                        WHERE phase=? AND group_no=? AND order_no<=?""",
                     (state["current_phase"], player_group_no, player_order_no),
                 ).fetchone()[0]
-        active_group_ids = set(group_team_ids(con, state["current_phase"], state["group_no"]))
+        replay_row = active_replay_for_group(con, state["current_phase"], state["group_no"])
+        active_replay = None
+        if replay_row:
+            active_replay = {
+                "scope": replay_row["scope"], "group_no": replay_row["group_no"],
+                "team_id": replay_row["team_id"],
+            }
+            if replay_row["team_id"] is not None:
+                replay_team = con.execute(
+                    "SELECT name FROM teams WHERE id=?", (replay_row["team_id"],)
+                ).fetchone()
+                active_replay["team_name"] = replay_team["name"] if replay_team else ""
+        completed_replay_team_ids = (
+            completed_team_replays_for_group(con, state["current_phase"], state["group_no"])
+            if state["current_phase"] in (2, 3, 4) else set()
+        )
+        if replay_row and replay_row["scope"] == "team" and replay_row["team_id"] is not None:
+            active_group_ids = {int(replay_row["team_id"])}
+        else:
+            active_group_ids = set(group_team_ids(con, state["current_phase"], state["group_no"]))
+            if not replay_row:
+                active_group_ids.difference_update(completed_replay_team_ids)
         active_team = None
         if state["current_phase"] == 5 and state["group_no"] <= 12:
             active_team = next((t for t in teams if t["id"] in active_group_ids), None)
@@ -581,11 +653,14 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
             "role_name": ROLE_NAMES[user["role"]], "user": user,
             "teams": teams, "total_teams": len(teams), "active_group_ids": list(active_group_ids),
             "phase_team_ids": phase_team_ids(con, state["current_phase"]),
+            "phase_team_groups": phase_team_groups,
+            "completed_replay_team_ids": list(completed_replay_team_ids),
             "active_team": active_team, "phase_team_counts": phase_counts,
             "qualified_direct_ids": list(direct_ids), "player_status": player_status,
             "elimination_announced": elimination_announced, "eliminated_count": len(eliminated_ids),
             "phase_draw": phase_draw, "player_group_no": player_group_no,
             "player_group_position": player_group_position, "player_order_no": player_order_no,
+            "active_replay": active_replay,
             "buzz_winner": buzz_winner, "my_judge_score": my_judge_score,
             "judge_scoring_open": scoring_open, "judge_confirmed_count": confirmed_count,
             "server_time_ms": int(time.time() * 1000),
@@ -1124,6 +1199,11 @@ async def enter_team_score(payload: dict[str, Any], authorization: str | None = 
         ).fetchone()
         if not membership or membership["group_no"] != state["group_no"]:
             raise HTTPException(400, "只能录入当前上场组的成绩")
+        replay = active_replay_for_group(con, phase, state["group_no"])
+        if replay and replay["scope"] == "team" and team_id != replay["team_id"]:
+            raise HTTPException(409, "当前仅允许录入正在重赛队伍的成绩")
+        if phase in (3, 4) and not replay and team_id in completed_team_replays_for_group(con, phase, state["group_no"]):
+            raise HTTPException(409, "该队伍已完成单队重赛，不能重复录入本组成绩")
         if phase == 2 and kind == "answer" and value not in (10, -10):
             raise HTTPException(400, "第二环节答对加10分，答错扣10分")
         if phase == 4 and kind == "score" and (value < 0 or value > 12 or not value.is_integer()):
@@ -1184,8 +1264,8 @@ async def adjust_score(payload: dict[str, Any], authorization: str | None = Head
             if not membership:
                 raise HTTPException(400, "该队伍未参加当前环节")
             group_no = int(membership["group_no"])
-            if group_no != state["group_no"]:
-                attempt_no = active_attempt(con, phase, group_no)
+            fallback_attempt = int(state["attempt_no"]) if group_no == state["group_no"] else active_attempt(con, phase, group_no)
+            attempt_no = active_team_attempt(con, phase, group_no, team_id, fallback_attempt)
         if phase == 5:
             judge_values = [float(row[0]) for row in con.execute(
                 """SELECT weighted FROM judge_scores WHERE phase=5 AND team_id=? AND attempt_no=?
@@ -1258,29 +1338,36 @@ async def complete_group(authorization: str | None = Header(default=None)) -> di
             require_phase1_scores_complete(con)
         if phase == 2 and state["current_question_no"] <= 10:
             raise HTTPException(409, "第二环节10道抢答题尚未完成")
+        replay = active_replay_for_group(con, phase, group_no)
+        replay_teams = (
+            [int(replay["team_id"])]
+            if replay and replay["scope"] == "team" and replay["team_id"] is not None
+            else group_team_ids(con, phase, group_no)
+        )
         if phase == 3:
-            teams = group_team_ids(con, phase, group_no)
-            for team_id in teams:
+            for team_id in replay_teams:
+                team_attempt = active_team_attempt(con, phase, group_no, team_id, int(state["attempt_no"]))
                 has_question = con.execute(
                     """SELECT 1 FROM question_assignments WHERE phase=3 AND group_no=? AND team_id=?
                        AND attempt_no=? AND valid=1 LIMIT 1""",
-                    (group_no, team_id, state["attempt_no"]),
+                    (group_no, team_id, team_attempt),
                 ).fetchone()
                 if not has_question:
                     raise HTTPException(409, "本组仍有队伍未选档位并抽题")
                 has_score = con.execute(
                     """SELECT 1 FROM score_entries WHERE phase=3 AND group_no=? AND team_id=?
                        AND attempt_no=? AND kind='answer' AND valid=1 LIMIT 1""",
-                    (group_no, team_id, state["attempt_no"]),
+                    (group_no, team_id, team_attempt),
                 ).fetchone()
                 if not has_score:
                     raise HTTPException(409, "本组仍有队伍未完成答题判分")
         if phase == 4:
-            for team_id in group_team_ids(con, phase, group_no):
+            for team_id in replay_teams:
+                team_attempt = active_team_attempt(con, phase, group_no, team_id, int(state["attempt_no"]))
                 has_score = con.execute(
                     """SELECT 1 FROM score_entries WHERE phase=4 AND group_no=? AND team_id=?
                        AND attempt_no=? AND kind='score' AND valid=1 LIMIT 1""",
-                    (group_no, team_id, state["attempt_no"]),
+                    (group_no, team_id, team_attempt),
                 ).fetchone()
                 if not has_score:
                     raise HTTPException(409, "本组仍有队伍未录入复活赛答对题数")
@@ -1302,8 +1389,27 @@ async def complete_group(authorization: str | None = Header(default=None)) -> di
             (phase, group_no, state["attempt_no"]),
         ).fetchone()
         if replay:
-            con.execute("UPDATE replay_backups SET completed_at=? WHERE id=?", (int(time.time()), replay["id"]))
-        if replay and replay["scope"] == "group" and replay["prior_status"] in ("pending_settlement", "settled"):
+            con.execute(
+                "UPDATE replay_backups SET completed_at=? WHERE batch_id=? AND group_no=? AND completed_at IS NULL",
+                (int(time.time()), replay["batch_id"], group_no),
+            )
+        if replay and replay["scope"] == "team":
+            if phase == 5 and replay["prior_status"] == "running" and replay["prior_group_no"] == group_no:
+                con.execute(
+                    """UPDATE event_state SET status='running',group_no=?,attempt_no=?,current_question_no=?,
+                       countdown_end_ms=NULL,buzz_winner_team_id=NULL,buzz_winner_player_id=NULL WHERE id=1""",
+                    (group_no, replay["to_attempt"], replay["prior_current_question_no"]),
+                )
+            else:
+                resumed_status = "pending_settlement" if replay["prior_status"] == "settled" else replay["prior_status"]
+                con.execute(
+                    """UPDATE event_state SET status=?,group_no=?,attempt_no=?,current_question_no=?,
+                       countdown_end_ms=NULL,buzz_winner_team_id=?,buzz_winner_player_id=? WHERE id=1""",
+                    (resumed_status, replay["prior_group_no"], replay["prior_attempt_no"],
+                     replay["prior_current_question_no"], replay["prior_buzz_winner_team_id"],
+                     replay["prior_buzz_winner_player_id"]),
+                )
+        elif replay and replay["scope"] == "group" and replay["prior_status"] in ("pending_settlement", "settled"):
             final_attempt = state["attempt_no"] if group_no == replay["prior_group_no"] else replay["prior_attempt_no"]
             con.execute(
                 """UPDATE event_state SET status='pending_settlement',group_no=?,attempt_no=?,current_question_no=?,
@@ -1490,6 +1596,35 @@ async def announce_phase_eliminations(authorization: str | None = Header(default
     return {"ok": True, "eliminated_count": eliminated_count, "already_announced": already_announced}
 
 
+@app.post("/api/competition/reset")
+async def reset_competition(authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer")
+    with closing(connect()) as con:
+        con.execute("DELETE FROM score_entries")
+        con.execute("DELETE FROM judge_scores")
+        con.execute("DELETE FROM judge_scoring_windows")
+        con.execute("DELETE FROM question_assignments")
+        con.execute("DELETE FROM replay_backups")
+        con.execute("DELETE FROM elimination_announcements")
+        con.execute("UPDATE teams SET stage1_points=NULL,stage2_points=NULL,final_total=NULL")
+        con.execute("DELETE FROM phase_participants")
+        team_ids = [int(row["id"]) for row in con.execute("SELECT id FROM teams ORDER BY team_no")]
+        con.executemany(
+            "INSERT INTO phase_participants(phase,team_id,group_no,order_no) VALUES(1,?,1,?)",
+            [(team_id, order_no) for order_no, team_id in enumerate(team_ids, 1)],
+        )
+        con.execute(
+            """UPDATE event_state SET current_phase=1,status='not_started',group_no=1,group_count=1,
+               attempt_no=1,countdown_end_ms=NULL,buzz_winner_team_id=NULL,buzz_winner_player_id=NULL,
+               current_question_no=1,qualified_direct_json='[]',qualified_revival_json='[]' WHERE id=1"""
+        )
+        log_action(con, user["id"], "重置整场比赛", "保留队伍、选手账号与题库；清空成绩、分组答题与评委记录")
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
 @app.post("/api/questions")
 def add_question(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
     user = user_from_header(authorization)
@@ -1529,7 +1664,12 @@ async def draw_current_questions(authorization: str | None = Header(default=None
         phase, group_no = state["current_phase"], state["group_no"]
         if phase not in (2, 4):
             raise HTTPException(400, "当前环节不使用题库抽题")
-        teams = group_team_ids(con, phase, group_no)
+        replay = active_replay_for_group(con, phase, group_no)
+        teams = (
+            [int(replay["team_id"])]
+            if replay and replay["scope"] == "team" and replay["team_id"] is not None
+            else group_team_ids(con, phase, group_no)
+        )
         attempt = state["attempt_no"]
         if con.execute(
             "SELECT 1 FROM question_assignments WHERE phase=? AND group_no=? AND attempt_no=? AND valid=1 LIMIT 1",
@@ -1552,15 +1692,23 @@ async def replay_group(payload: dict[str, Any], authorization: str | None = Head
         phase = int(payload.get("phase", state["current_phase"]))
         scope = str(payload.get("scope", "group"))
         group_no = int(payload.get("group_no", state["group_no"]))
+        team_id = int(payload.get("team_id", 0) or 0)
         if phase != state["current_phase"] or phase not in (2, 3, 4, 5):
             raise HTTPException(400, "仅支持第二至第五环节重赛")
         if state["status"] not in ("running", "pending_settlement", "settled"):
             raise HTTPException(409, "当前环节状态不允许重赛")
-        if scope not in ("group", "phase"):
-            raise HTTPException(400, "重赛范围只能是组或整个环节")
-        if scope == "group" and not 1 <= group_no <= state["group_count"]:
+        if scope not in ("group", "phase", "team"):
+            raise HTTPException(400, "重赛范围只能是队伍、组或整个环节")
+        if scope == "team":
+            membership = con.execute(
+                "SELECT group_no FROM phase_participants WHERE phase=? AND team_id=?", (phase, team_id)
+            ).fetchone()
+            if not membership:
+                raise HTTPException(400, "所选队伍未参加当前环节")
+            group_no = int(membership["group_no"])
+        if scope in ("group", "team") and not 1 <= group_no <= state["group_count"]:
             raise HTTPException(400, "重赛组号超出当前环节范围")
-        if scope == "group" and group_no > state["group_no"]:
+        if scope in ("group", "team") and group_no > state["group_no"]:
             raise HTTPException(409, "尚未上场的小组不能重赛")
         if con.execute(
             """SELECT 1 FROM replay_backups WHERE phase=? AND completed_at IS NULL
@@ -1575,41 +1723,46 @@ async def replay_group(payload: dict[str, Any], authorization: str | None = Head
         attempts: dict[int, int] = {}
         question_count_drawn = 0
         for target_group in target_groups:
-            teams = group_team_ids(con, phase, target_group)
-            if not teams:
+            group_teams = group_team_ids(con, phase, target_group)
+            teams = [team_id] if scope == "team" else group_teams
+            if not teams or any(target_id not in group_teams for target_id in teams):
                 raise HTTPException(400, f"第{target_group}组没有参赛队伍")
-            from_attempt = (
+            to_attempt = current_attempt(con, phase, target_group) + 1
+            fallback_attempt = (
                 int(state["attempt_no"]) if target_group == state["group_no"]
                 else active_attempt(con, phase, target_group)
             )
-            to_attempt = current_attempt(con, phase, target_group) + 1
-            con.execute(
-                """INSERT INTO replay_backups(batch_id,scope,phase,group_no,from_attempt,to_attempt,
-                   prior_status,prior_group_no,prior_attempt_no,prior_current_question_no,prior_countdown_end_ms,
-                   prior_buzz_winner_team_id,prior_buzz_winner_player_id,actor_id,created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (batch_id, scope, phase, target_group, from_attempt, to_attempt, state["status"],
-                 state["group_no"], state["attempt_no"], state["current_question_no"], state["countdown_end_ms"],
-                 state["buzz_winner_team_id"], state["buzz_winner_player_id"], user["id"], int(time.time())),
-            )
-            marks = ",".join("?" for _ in teams)
-            con.execute(
-                f"""UPDATE score_entries SET valid=0 WHERE phase=? AND group_no=? AND attempt_no=?
-                    AND team_id IN ({marks}) AND valid=1""",
-                [phase, target_group, from_attempt, *teams],
-            )
-            if phase == 5:
-                con.execute(
-                    f"""UPDATE judge_scores SET valid=0 WHERE phase=5 AND attempt_no=?
-                        AND team_id IN ({marks}) AND valid=1""",
-                    [from_attempt, *teams],
+            for target_team_id in teams:
+                from_attempt = active_team_attempt(
+                    con, phase, target_group, target_team_id, fallback_attempt
                 )
-            if phase in (2, 3, 4):
                 con.execute(
-                    f"""UPDATE question_assignments SET valid=0 WHERE phase=? AND group_no=? AND attempt_no=?
-                        AND team_id IN ({marks}) AND valid=1""",
-                    [phase, target_group, from_attempt, *teams],
+                    """INSERT INTO replay_backups(batch_id,scope,phase,group_no,team_id,from_attempt,to_attempt,
+                       prior_status,prior_group_no,prior_attempt_no,prior_current_question_no,prior_countdown_end_ms,
+                       prior_buzz_winner_team_id,prior_buzz_winner_player_id,actor_id,created_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (batch_id, scope, phase, target_group, target_team_id, from_attempt, to_attempt,
+                     state["status"], state["group_no"], state["attempt_no"], state["current_question_no"],
+                     state["countdown_end_ms"], state["buzz_winner_team_id"],
+                     state["buzz_winner_player_id"], user["id"], int(time.time())),
                 )
+                con.execute(
+                    """UPDATE score_entries SET valid=0 WHERE phase=? AND group_no=? AND attempt_no=?
+                       AND team_id=? AND valid=1""",
+                    (phase, target_group, from_attempt, target_team_id),
+                )
+                if phase == 5:
+                    con.execute(
+                        """UPDATE judge_scores SET valid=0 WHERE phase=5 AND attempt_no=?
+                           AND team_id=? AND valid=1""",
+                        (from_attempt, target_team_id),
+                    )
+                if phase in (2, 3, 4):
+                    con.execute(
+                        """UPDATE question_assignments SET valid=0 WHERE phase=? AND group_no=?
+                           AND attempt_no=? AND team_id=? AND valid=1""",
+                        (phase, target_group, from_attempt, target_team_id),
+                    )
             if phase in (2, 4):
                 question_count_drawn += len(draw_questions(con, phase, target_group, to_attempt, teams))
             attempts[target_group] = to_attempt
@@ -1624,11 +1777,15 @@ async def replay_group(payload: dict[str, Any], authorization: str | None = Head
                buzz_winner_team_id=NULL,buzz_winner_player_id=NULL,current_question_no=1 WHERE id=1""",
             (first_group, attempts[first_group]),
         )
-        log_action(con, user["id"], "重赛环节" if scope == "phase" else "重赛指定组",
-                   f"phase={phase}; scope={scope}; group={group_no}; batch={batch_id}")
+        action = {"phase": "重赛环节", "group": "重赛指定组", "team": "重赛指定队伍"}[scope]
+        log_action(con, user["id"], action,
+                   f"phase={phase}; scope={scope}; group={group_no}; team_id={team_id or ''}; batch={batch_id}")
         con.commit()
     await broadcast_state()
-    return {"ok": True, "scope": scope, "groups": target_groups, "questions_drawn": question_count_drawn}
+    return {
+        "ok": True, "scope": scope, "groups": target_groups, "team_id": team_id or None,
+        "questions_drawn": question_count_drawn,
+    }
 
 
 @app.post("/api/phase/replay/restore")
@@ -1638,7 +1795,8 @@ async def restore_replay(payload: dict[str, Any], authorization: str | None = He
     phase = int(payload.get("phase", 0))
     scope = str(payload.get("scope", "group"))
     group_no = int(payload.get("group_no", 0))
-    if phase not in (2, 3, 4, 5) or scope not in ("group", "phase"):
+    team_id = int(payload.get("team_id", 0) or 0)
+    if phase not in (2, 3, 4, 5) or scope not in ("group", "phase", "team"):
         raise HTTPException(400, "无效的恢复目标")
     with closing(connect()) as con:
         state = read_state(con)
@@ -1651,10 +1809,14 @@ async def restore_replay(payload: dict[str, Any], authorization: str | None = He
         ).fetchone()
         if not backup:
             raise HTTPException(404, "没有可恢复的重赛记录")
-        if backup["scope"] != scope or (scope == "group" and backup["group_no"] != group_no):
+        if (
+            backup["scope"] != scope
+            or (scope == "group" and backup["group_no"] != group_no)
+            or (scope == "team" and (not team_id or backup["team_id"] != team_id))
+        ):
             raise HTTPException(409, "请先恢复最近一次重赛，再恢复更早的成绩")
         backups = con.execute(
-            "SELECT * FROM replay_backups WHERE batch_id=? AND restored_at IS NULL ORDER BY group_no",
+            "SELECT * FROM replay_backups WHERE batch_id=? AND restored_at IS NULL ORDER BY group_no,team_id",
             (backup["batch_id"],),
         ).fetchall()
         completed = all(item["completed_at"] is not None for item in backups)
@@ -1666,31 +1828,30 @@ async def restore_replay(payload: dict[str, Any], authorization: str | None = He
         ):
             raise HTTPException(409, "该组原比赛未完成，重赛结束后不能恢复未完成的成绩")
         for item in backups:
-            teams = group_team_ids(con, phase, item["group_no"])
+            teams = [int(item["team_id"])] if item["team_id"] is not None else group_team_ids(con, phase, item["group_no"])
             if not teams:
                 continue
-            marks = ",".join("?" for _ in teams)
-            con.execute(
-                f"""UPDATE score_entries SET valid=0 WHERE phase=? AND group_no=? AND attempt_no=?
-                    AND team_id IN ({marks})""",
-                [phase, item["group_no"], item["to_attempt"], *teams],
-            )
-            con.execute(
-                f"""UPDATE judge_scores SET valid=0 WHERE phase=5 AND team_id IN ({marks})
-                    AND attempt_no=?""",
-                [*teams, item["to_attempt"]],
-            )
-            con.execute(
-                f"""UPDATE score_entries SET valid=1 WHERE phase=? AND group_no=? AND attempt_no=?
-                    AND team_id IN ({marks})""",
-                [phase, item["group_no"], item["from_attempt"], *teams],
-            )
-            con.execute(
-                f"""UPDATE judge_scores SET valid=1 WHERE phase=5 AND team_id IN ({marks})
-                    AND attempt_no=?""",
-                [*teams, item["from_attempt"]],
-            )
+            for target_team_id in teams:
+                con.execute(
+                    """UPDATE score_entries SET valid=0 WHERE phase=? AND group_no=? AND attempt_no=?
+                       AND team_id=?""",
+                    (phase, item["group_no"], item["to_attempt"], target_team_id),
+                )
+                con.execute(
+                    """UPDATE judge_scores SET valid=0 WHERE phase=5 AND team_id=? AND attempt_no=?""",
+                    (target_team_id, item["to_attempt"]),
+                )
+                con.execute(
+                    """UPDATE score_entries SET valid=1 WHERE phase=? AND group_no=? AND attempt_no=?
+                       AND team_id=?""",
+                    (phase, item["group_no"], item["from_attempt"], target_team_id),
+                )
+                con.execute(
+                    """UPDATE judge_scores SET valid=1 WHERE phase=5 AND team_id=? AND attempt_no=?""",
+                    (target_team_id, item["from_attempt"]),
+                )
             if phase in (2, 3, 4):
+                marks = ",".join("?" for _ in teams)
                 con.execute(
                     f"""UPDATE question_assignments SET valid=0 WHERE phase=? AND group_no=?
                         AND attempt_no=? AND team_id IN ({marks})""",
@@ -1716,7 +1877,7 @@ async def restore_replay(payload: dict[str, Any], authorization: str | None = He
             restored_status = "settled"
             con.execute("UPDATE event_state SET status='settled' WHERE id=1")
         if (
-            completed and scope == "group" and state["group_no"] == group_no
+            completed and scope in ("group", "team") and state["group_no"] == backup["group_no"]
             and state["attempt_no"] == backup["to_attempt"]
         ):
             con.execute("UPDATE event_state SET attempt_no=? WHERE id=1", (backup["from_attempt"],))
@@ -1747,6 +1908,10 @@ def current_questions(authorization: str | None = Header(default=None)) -> dict[
         if team_id:
             query += " AND a.team_id=?"
             params.append(team_id)
+        replay = active_replay_for_group(con, state["current_phase"], state["group_no"])
+        if replay and replay["scope"] == "team" and replay["team_id"] is not None:
+            query += " AND a.team_id=?"
+            params.append(replay["team_id"])
         if state["current_phase"] in (2, 4):
             query += " AND a.slot_no=?"
             params.append(state["current_question_no"])
@@ -1777,6 +1942,11 @@ async def select_tier(payload: dict[str, Any], authorization: str | None = Heade
         ).fetchone()
         if not membership or membership["group_no"] != state["group_no"]:
             raise HTTPException(403, "本队不在当前上场组")
+        replay = active_replay_for_group(con, 3, state["group_no"])
+        if replay and replay["scope"] == "team" and user["team_id"] != replay["team_id"]:
+            raise HTTPException(403, "当前仅允许重赛队伍选题")
+        if not replay and user["team_id"] in completed_team_replays_for_group(con, 3, state["group_no"]):
+            raise HTTPException(409, "本队已完成单队重赛，等待裁判推进")
         attempt = state["attempt_no"]
         assigned = con.execute(
             """SELECT 1 FROM question_assignments WHERE phase=3 AND group_no=? AND team_id=?
@@ -1864,6 +2034,11 @@ async def buzz(authorization: str | None = Header(default=None)) -> dict[str, An
             ).fetchone()
             if not allowed:
                 return {"accepted": False, "reason": "not_active_group", "message": "本组之外的队伍不能抢答"}
+            replay = active_replay_for_group(con, 2, state["group_no"])
+            if replay and replay["scope"] == "team" and user["team_id"] != replay["team_id"]:
+                return {"accepted": False, "reason": "team_replay_only", "message": "当前仅限指定队伍重赛"}
+            if not replay and user["team_id"] in completed_team_replays_for_group(con, 2, state["group_no"]):
+                return {"accepted": False, "reason": "team_replay_complete", "message": "本队已完成单队重赛"}
             con.execute(
                 "UPDATE event_state SET buzz_winner_team_id=?,buzz_winner_player_id=? WHERE id=1",
                 (user["team_id"], user["player_id"]),

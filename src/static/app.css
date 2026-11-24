@@ -194,6 +194,9 @@ tbody tr:hover { background: #f8fafc; }
 .question-display p { margin: 8px 0 0; color: #172033; font-size: 14px; line-height: 22px; }
 .countdown-large { display: inline-flex; align-items: center; justify-content: center; min-width: 98px; min-height: 46px; color: #fbbf24; font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; }
 .projection-meta { display: grid; justify-items: end; gap: 6px; }
+.projection-replay-banner { display: flex; align-items: center; gap: 12px; min-height: 34px; padding: 6px 12px; border: 1px solid #854d0e; border-radius: 8px; color: #fde68a; background: #422006; }
+.projection-replay-banner strong { font-size: 12px; }
+.projection-replay-banner span { color: #fff7ed; font-size: 13px; font-weight: 700; }
 .projection-winner { display: flex; align-items: center; gap: 14px; margin: 18px 0 0; padding: 14px 18px; border: 1px solid #854d0e; border-radius: 9px; color: #fde68a; background: #422006; }
 .projection-winner strong { font-size: 16px; }
 .projection-winner span { color: #fff7ed; font-size: 19px; font-weight: 700; }
@@ -265,7 +268,12 @@ tbody tr:hover { background: #f8fafc; }
 .player-mode .main-content, .judge-mode .main-content, .projection-mode .main-content { max-width: 1320px; padding: 28px; }
 .player-card { max-width: 960px; margin: 0 auto; padding: clamp(20px,4vw,40px); border: 1px solid var(--line); border-radius: 12px; background: #fff; box-shadow: var(--shadow); }
 .player-card h1 { margin: 8px 0; font-size: clamp(28px,4vw,40px); line-height: 1.18; }
-.player-member { margin: 0; color: var(--muted); font-size: 14px; }
+.player-current-account { display: grid; gap: 3px; margin: 14px 0 8px; padding: 12px 14px; border: 1px solid #bfdbfe; border-radius: 9px; color: #1e3a8a; background: #eff6ff; }
+.player-current-account span { color: #475569; font-size: 11px; font-weight: 650; }
+.player-current-account strong { font-size: 16px; line-height: 22px; }
+.player-current-account small { color: #475569; font-size: 12px; }
+.player-member { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
+.player-member span { color: #475569; font-weight: 650; }
 .player-score { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 26px 0 18px; padding: 18px 20px; border: 1px solid #bfdbfe; border-radius: 9px; background: var(--blue-50); }
 .player-score span { color: #475569; font-size: 13px; }
 .player-score strong { color: var(--blue-900); font-size: 30px; line-height: 36px; font-variant-numeric: tabular-nums; }

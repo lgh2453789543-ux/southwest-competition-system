@@ -5,10 +5,25 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f8fafc">
   <title>西南大区赛 · 赛事控制台</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <style>
+    [hidden] { display: none !important; }
+    #launch-help {
+      max-width: 36rem;
+      margin: 10vh auto;
+      padding: 1.5rem;
+      font: 16px/1.65 system-ui, sans-serif;
+      color: #172033;
+    }
+  </style>
+  <link id="app-styles" rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-  <main id="login-view" class="login-layout">
+  <main id="launch-help">
+    <h1>打开赛事后台</h1>
+    <p>在项目目录双击 <strong>Start-Competition.cmd</strong>，服务启动后会自动打开后台。</p>
+    <p><a href="http://127.0.0.1:8000/">访问本机后台</a></p>
+  </main>
+  <main id="login-view" class="login-layout" hidden>
     <section class="login-panel" aria-labelledby="login-title">
       <a class="brand" href="/" aria-label="西南大区赛首页">
         <span class="brand-mark" aria-hidden="true">SW</span>
@@ -27,7 +42,7 @@
         <p id="login-error" class="form-error" role="alert"></p>
         <button class="button button-primary button-wide" type="submit">登录</button>
       </form>
-      <section id="demo-access" class="demo-access" aria-label="本地开发测试账号">
+      <section id="demo-access" class="demo-access is-hidden" aria-label="本地开发测试账号">
         <div class="section-heading">
           <div><h2>本地测试账号</h2><p>密码统一为 <code>demo123!</code></p></div>
           <span class="environment-tag">开发环境</span>
@@ -60,7 +75,7 @@
     </aside>
   </main>
 
-  <div id="console-view" class="app-shell is-hidden">
+  <div id="console-view" class="app-shell" hidden>
     <aside id="sidebar" class="sidebar">
       <a class="brand brand-sidebar" href="/" aria-label="返回赛事总控台">
         <span class="brand-mark" aria-hidden="true">SW</span>
@@ -76,7 +91,7 @@
     <section class="workspace">
       <header class="topbar">
         <div class="breadcrumbs"><span>赛事控制</span><span class="crumb-separator">/</span><strong id="page-title">赛事总控台</strong></div>
-        <div class="topbar-actions"><span id="sync-status" class="sync-status"><span class="live-dot"></span>实时同步</span><span id="top-user-role" class="role-pill">裁判</span></div>
+        <div class="topbar-actions"><span id="sync-status" class="sync-status"><span class="live-dot"></span>实时同步</span><span id="top-user-role" class="role-pill">裁判</span><button id="top-logout-button" class="button button-quiet button-small" type="button">退出</button></div>
       </header>
       <main id="main-content" class="main-content" tabindex="-1"></main>
     </section>

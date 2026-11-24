@@ -129,6 +129,7 @@ a { color: inherit; text-decoration: none; }
 .breadcrumbs strong { color: var(--ink); font-weight: 700; }
 .crumb-separator { color: #cbd5e1; }
 .topbar-actions { display: flex; align-items: center; gap: 14px; }
+#top-logout-button { display: none; }
 .sync-status { display: inline-flex; align-items: center; gap: 7px; color: #475569; font-size: 12px; }
 .sync-status.offline .live-dot { background: #f59e0b; }
 .role-pill { color: var(--blue-900); background: var(--blue-50); }
@@ -251,8 +252,11 @@ tbody tr:hover { background: #f8fafc; }
 .question-list { display: grid; gap: 14px; margin: 0; padding-left: 22px; color: #334155; font-size: 13px; line-height: 21px; }
 .question-list li { padding-left: 3px; }
 .question-list p { margin: 6px 0 0; }
-.player-mode .sidebar, .player-mode .topbar, .judge-mode .sidebar, .judge-mode .topbar,
+.player-mode .sidebar, .judge-mode .sidebar,
 .projection-mode .sidebar, .projection-mode .topbar { display: none; }
+.player-mode #top-logout-button, .judge-mode #top-logout-button { display: inline-flex; }
+.player-mode .breadcrumbs, .judge-mode .breadcrumbs { display: none; }
+.player-mode .topbar, .judge-mode .topbar { justify-content: flex-end; }
 .player-mode, .judge-mode, .projection-mode { display: block; }
 .player-mode .main-content, .judge-mode .main-content, .projection-mode .main-content { max-width: 1320px; padding: 28px; }
 .player-card { max-width: 960px; margin: 0 auto; padding: clamp(20px,4vw,40px); border: 1px solid var(--line); border-radius: 12px; background: #fff; box-shadow: var(--shadow); }
@@ -298,6 +302,7 @@ tbody tr:hover { background: #f8fafc; }
   .menu-icon { width: 18px; height: 18px; }
   .workspace { padding-bottom: 74px; }
   .topbar { height: 54px; padding: 0 14px; }
+  #top-logout-button { display: inline-flex; }
   .main-content { padding: 18px 12px 30px; }
   .page-heading { display: block; }
   .heading-actions { justify-content: flex-start; margin-top: 12px; }

@@ -29,6 +29,7 @@ let currentState = null;
 let currentMenu = "overview";
 let socket = null;
 let toastTimer = null;
+let serverTimeOffsetMs = 0;
 
 function escapeHtml(value) {
   return String(value == null ? "" : value).replace(/[&<>"']/g, function (char) {
@@ -138,6 +139,7 @@ function connectSocket() {
     if (message.type === "refresh") refreshState();
     if (message.type === "state") {
       currentState = message.payload;
+      serverTimeOffsetMs = Number(currentState.server_time_ms || Date.now()) - Date.now();
       renderCurrentPage();
       loadCurrentQuestions();
     }
@@ -161,7 +163,10 @@ function updateSyncStatus(connected) {
 async function refreshState() {
   if (!token) return;
   try {
+    const requestStartedAt = Date.now();
     currentState = await api("/api/state");
+    const requestFinishedAt = Date.now();
+    serverTimeOffsetMs = Number(currentState.server_time_ms || requestFinishedAt) - (requestStartedAt + requestFinishedAt) / 2;
     renderCurrentPage();
     loadCurrentQuestions();
   } catch (error) {
@@ -325,20 +330,28 @@ function renderQuickOperations(state) {
   if (state.current_phase === 2 && state.status === "running") {
     html += '<div class="operation-box"><h3>抢答控制 · 第 ' + state.current_question_no + ' / 10 题</h3><p>倒计时结束前点击无效；同组仅第一位选手获得答题机会。</p><div id="active-question" class="question-display"></div><div class="toolbar"><button class="button button-primary" data-action="buzzer-start">开始3秒倒计时</button><span id="countdown" class="status-tag"></span></div>';
     if (state.buzz_winner_team_id) html += '<p class="success-box">抢答成功：' + escapeHtml(currentState.buzz_winner ? currentState.buzz_winner.team_name : "队伍") + " · " + escapeHtml(currentState.buzz_winner ? currentState.buzz_winner.player_name : "选手") + '。裁判判定后直接计入队伍总分。</p><div class="toolbar"><button class="button button-secondary" data-action="buzz-correct">回答正确 +10</button><button class="button button-danger" data-action="buzz-wrong">回答错误 −10</button></div>';
-    else html += '<div class="toolbar"><button class="button button-quiet button-small" data-action="buzzer-skip">无人抢答，跳过本题</button></div>';
+    else html += '<div class="toolbar"><button class="button button-quiet button-small" data-action="buzzer-skip"' +
+      (state.countdown_end_ms && state.countdown_end_ms > Date.now() + serverTimeOffsetMs ? " disabled" : "") + '>无人抢答，跳过本题</button></div>';
     html += "</div>";
   }
-  if (state.current_phase === 1 && state.status === "running") {
+  if (state.current_phase === 1 && ["running", "pending_settlement", "settled"].includes(state.status)) {
     html += '<div class="operation-box"><h3>录入第一环节个人分</h3><p>录入三位选手分数，系统自动计算队伍平均分。</p><form id="phase1-form" class="inline-form"><div class="field full"><label for="player-select">选手</label><select id="player-select" class="select" required></select></div><div class="field"><label for="player-score">个人得分 / 100</label><input id="player-score" class="input" type="number" min="0" max="100" step="0.01" required></div><button class="button button-primary" type="submit">保存成绩</button></form></div>';
   }
   if (state.current_phase === 3 && state.status === "running") {
-    html += '<div class="operation-box"><h3>第三环节计分</h3><p>队伍选档抽题后，答对加所选档位分，答错扣所选档位分。</p><form id="phase3-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>判定结果</label><select id="score-result" class="select"><option value="correct">正确</option><option value="wrong">错误</option></select></div><div class="field"><label>档位</label><select id="score-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
+    html += '<div class="operation-box"><h3>第三环节计分</h3><p>答对加档位分，答错扣档位分；未作答记0分，不阻塞后续队伍。</p><form id="phase3-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>判定结果</label><select id="score-result" class="select"><option value="correct">正确</option><option value="wrong">错误</option><option value="unanswered">未作答</option></select></div><div class="field"><label>档位</label><select id="score-tier" class="select"><option value="10">10分</option><option value="20">20分</option><option value="30">30分</option></select></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
   }
   if (state.current_phase === 4 && state.status === "running") {
-    html += '<div class="operation-box"><h3>复活赛计分</h3><p>单独记录环节分，前两名复活；分数不加入前三环节累计。</p><form id="phase4-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>复活赛得分</label><input id="revival-score" class="input" type="number" step="0.01" required></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
+    html += '<div class="operation-box"><h3>复活赛计分</h3><p>单独记录12题答对题数，前两名复活；分数不加入前三环节累计。</p><form id="phase4-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>答对题数 / 12</label><input id="revival-score" class="input" type="number" min="0" max="12" step="1" required></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
   }
-  if (state.status === "running" && state.current_phase >= 2 && state.current_phase <= 4) {
-    html += '<div class="operation-box"><h3>重赛当前组</h3><p>作废本次成绩并从题库重新抽题；新题会排除本组队伍以前做过的题。</p><button class="button button-danger button-small" data-action="replay">重赛本组</button></div>';
+  if (state.current_phase <= 4 && ["running", "pending_settlement"].includes(state.status)) {
+    html += '<div class="operation-box"><h3>修正当前环节分数</h3><p>使用正数加分、负数扣分；填写原因后会保留操作记录。</p><form id="adjust-form" class="inline-form"><div class="field"><label>队伍</label><select id="adjust-team" class="select" required></select></div><div class="field"><label>分数变化</label><input id="adjust-value" class="input" type="number" step="0.01" required placeholder="例如 +1 或 -1"></div><div class="field full"><label>修正原因</label><input id="adjust-note" class="input" maxlength="300" required></div><button class="button button-secondary" type="submit">保存修正</button></form></div>';
+  }
+  if (state.current_phase >= 2 && state.current_phase <= 5 && ["running", "pending_settlement", "settled"].includes(state.status)) {
+    const groupOptions = Array.from({ length: state.group_count }, function (_, index) {
+      const groupNo = index + 1;
+      return '<option value="' + groupNo + '"' + (groupNo === state.group_no ? " selected" : "") + ">第 " + groupNo + " 组</option>";
+    }).join("");
+    html += '<div class="operation-box"><h3>重赛与恢复</h3><p>新题会排除该组队伍此前做过的题；原成绩保留，可恢复重赛前结果。</p><div class="field"><label for="replay-group">选择组</label><select id="replay-group" class="select">' + groupOptions + '</select></div><div class="toolbar section-spaced"><button class="button button-danger button-small" data-action="replay-group">重赛所选组</button><button class="button button-danger button-small" data-action="replay-phase">重赛本环节</button></div><div class="toolbar section-spaced"><button class="button button-quiet button-small" data-action="restore-group">恢复所选组成绩</button><button class="button button-quiet button-small" data-action="restore-phase">恢复本环节成绩</button></div></div>';
   }
   if (state.status === "settled") {
     html += '<div class="operation-box"><h3>环节已结算</h3><p>下一环节尚未开始。进入下一环节前，投屏和选手端仍显示当前结算状态。</p></div>';
@@ -360,7 +373,24 @@ function bindPhaseControls() {
         if (action === "buzz-correct") await api("/api/buzzer/result", { method: "POST", body: JSON.stringify({ correct: true }) });
         if (action === "buzz-wrong") await api("/api/buzzer/result", { method: "POST", body: JSON.stringify({ correct: false }) });
         if (action === "buzzer-skip") await api("/api/buzzer/skip", { method: "POST" });
-        if (action === "replay") await api("/api/phase/replay", { method: "POST", body: JSON.stringify({}) });
+        if (["replay-group", "replay-phase"].includes(action)) {
+          const scope = action === "replay-phase" ? "phase" : "group";
+          const groupNo = Number(document.getElementById("replay-group").value);
+          const label = scope === "phase" ? "重赛整个环节" : "重赛第 " + groupNo + " 组";
+          if (!window.confirm(label + "会使该范围当前成绩暂时失效，是否继续？")) return;
+          await api("/api/phase/replay", {
+            method: "POST",
+            body: JSON.stringify({ scope: scope, group_no: groupNo })
+          });
+        }
+        if (["restore-group", "restore-phase"].includes(action)) {
+          const scope = action === "restore-phase" ? "phase" : "group";
+          const groupNo = Number(document.getElementById("replay-group").value);
+          await api("/api/phase/replay/restore", {
+            method: "POST",
+            body: JSON.stringify({ phase: currentState.state.current_phase, scope: scope, group_no: groupNo })
+          });
+        }
         if (action === "draw") await api("/api/questions/draw", { method: "POST" });
         await refreshState();
         showToast("操作已提交", "success");
@@ -402,16 +432,18 @@ function bindScoreForms() {
       event.preventDefault();
       const isThree = id === "phase3-form";
       const tier = isThree ? Number(document.getElementById("score-tier").value) : Number(document.getElementById("revival-score").value);
-      const correct = !isThree || document.getElementById("score-result").value === "correct";
+      const result = isThree ? document.getElementById("score-result").value : "correct";
+      const unanswered = result === "unanswered";
+      const correct = !isThree || result === "correct";
       try {
         await api("/api/scores/team", {
           method: "POST",
           body: JSON.stringify({
             phase: isThree ? 3 : 4,
             team_id: Number(document.getElementById("score-team").value),
-            value: isThree ? (correct ? tier : -tier) : tier,
+            value: isThree ? (unanswered ? 0 : correct ? tier : -tier) : tier,
             kind: isThree ? "answer" : "score",
-            note: isThree ? "第三环节档位判分" : "复活赛计分"
+            note: isThree ? (unanswered ? "第三环节未作答" : "第三环节档位判分") : "复活赛计分"
           })
         });
         form.reset();
@@ -420,6 +452,27 @@ function bindScoreForms() {
       } catch (error) { showToast(error.message, "error"); }
     });
   });
+  const adjustForm = document.getElementById("adjust-form");
+  if (adjustForm) {
+    populateAdjustmentTeamSelect();
+    adjustForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      try {
+        await api("/api/scores/adjust", {
+          method: "POST",
+          body: JSON.stringify({
+            phase: currentState.state.current_phase,
+            team_id: Number(document.getElementById("adjust-team").value),
+            value: Number(document.getElementById("adjust-value").value),
+            note: document.getElementById("adjust-note").value
+          })
+        });
+        adjustForm.reset();
+        await refreshState();
+        showToast("分数修正已保存", "success");
+      } catch (error) { showToast(error.message, "error"); }
+    });
+  }
 }
 
 async function loadPlayersIntoSelect() {
@@ -429,7 +482,7 @@ async function loadPlayersIntoSelect() {
     const result = await api("/api/players");
     select.innerHTML = result.players.map(function (player) {
       return '<option value="' + player.id + '">' + escapeHtml(player.team_name) + " · " +
-        escapeHtml(player.name) + "（" + player.member_no + "）</option>";
+        escapeHtml(player.name) + "（" + player.member_no + "） · " + (player.phase1_score == null ? "未录分" : "已录 " + scoreText(player.phase1_score)) + "</option>";
     }).join("");
   } catch (error) { showToast(error.message, "error"); }
 }
@@ -443,12 +496,30 @@ function populateTeamSelect() {
   }).join("");
 }
 
+async function populateAdjustmentTeamSelect() {
+  const select = document.getElementById("adjust-team");
+  if (!select || !currentState) return;
+  try {
+    const result = await api("/api/players");
+    const allowed = new Set(currentState.phase_team_ids || []);
+    const teams = new Map();
+    result.players.forEach(function (player) {
+      if (allowed.has(player.team_id)) teams.set(player.team_id, player);
+    });
+    select.innerHTML = Array.from(teams.values()).map(function (team) {
+      return '<option value="' + team.team_id + '">' + escapeHtml(team.team_name) + "</option>";
+    }).join("");
+  } catch (error) { showToast(error.message, "error"); }
+}
+
 function tickCountdown(targetId) {
   const target = document.getElementById(targetId || "countdown");
   if (!target || !currentState || !currentState.state.countdown_end_ms) return;
   function draw() {
-    const remaining = Math.max(0, currentState.state.countdown_end_ms - Date.now());
+    const remaining = Math.max(0, currentState.state.countdown_end_ms - (Date.now() + serverTimeOffsetMs));
     target.textContent = remaining > 0 ? (remaining / 1000).toFixed(1) + " 秒" : "可以抢答";
+    const skip = document.querySelector("[data-action='buzzer-skip']");
+    if (skip) skip.disabled = remaining > 0;
     if (remaining > 0 && document.body.contains(target)) window.setTimeout(draw, 80);
   }
   draw();
@@ -519,14 +590,14 @@ async function renderTeams() {
     const result = await api("/api/players");
     const rows = result.players.map(function (player) {
       return "<tr><td>" + player.team_no + "</td><td>" + escapeHtml(player.team_name) + "</td><td>" +
-        player.member_no + "</td><td>" + escapeHtml(player.name) + "</td></tr>";
+        player.member_no + "</td><td>" + escapeHtml(player.name) + "</td><td>" + scoreText(player.phase1_score) + "</td></tr>";
     }).join("");
     const importForm = currentUser.role === "developer"
       ? '<section class="card section-spaced"><div class="card-header"><div><h2>导入正式名单</h2><p>CSV列：team_no、team_name、member_no、player_name；每队3人。</p></div></div><div class="card-body"><form id="roster-form" class="inline-form"><div class="field full"><label for="roster-file">选择 UTF-8 CSV 文件</label><input id="roster-file" class="input" type="file" accept=\".csv,text/csv\" required></div><button class="button button-primary" type="submit">校验并导入114名选手</button></form><p class="small-note">导入前系统校验38队、每队3人和成员序号，不完整时整批拒绝。</p></div></section>'
       : "";
     container.innerHTML = pageHeading("队伍与选手", "管理台账包含38支队伍和114名选手。", "") +
       '<section class="card"><div class="card-header"><div><h2>选手名册</h2><p>当前为本地测试占位名单，正式参赛名单待导入。</p></div><span class="status-tag">' +
-      result.players.length + " 名选手</span></div><div class=\"card-body\"><div class=\"search-row\"><input id=\"team-search\" class=\"input\" placeholder=\"搜索队伍或选手\" aria-label=\"搜索队伍或选手\"></div><div class=\"table-wrap\"><table><thead><tr><th>队号</th><th>队伍</th><th>成员序号</th><th>选手姓名</th></tr></thead><tbody id=\"player-rows\">" +
+      result.players.length + " 名选手</span></div><div class=\"card-body\"><div class=\"search-row\"><input id=\"team-search\" class=\"input\" placeholder=\"搜索队伍或选手\" aria-label=\"搜索队伍或选手\"></div><div class=\"table-wrap\"><table><thead><tr><th>队号</th><th>队伍</th><th>成员序号</th><th>选手姓名</th><th>第一环节个人分</th></tr></thead><tbody id=\"player-rows\">" +
       rows + "</tbody></table></div></div></section>" + importForm;
     document.getElementById("team-search").addEventListener("input", function () {
       const query = this.value.trim().toLowerCase();
@@ -679,12 +750,22 @@ function renderPlayer() {
   }
   const name = team ? team.name : "未关联队伍";
   const total = team ? team.prelim_total : 0;
+  const scoreBreakdown = team ? '<div class="player-score-breakdown">' +
+    '<div><span>第一环节</span><strong>' + scoreText(team.phase1) + '</strong></div>' +
+    '<div><span>第二环节</span><strong>' + scoreText(team.phase2) + '</strong></div>' +
+    '<div><span>第三环节</span><strong>' + scoreText(team.phase3) + '</strong></div>' +
+    '<div><span>复活赛</span><strong>' + scoreText(team.phase4) + '</strong></div>' +
+    '<div><span>第一阶段名次分</span><strong>' + scoreText(team.stage1_points) + '</strong></div>' +
+    '<div><span>第五环节平均分</span><strong>' + scoreText(team.judge_average) + '</strong></div>' +
+    '<div><span>第二阶段名次分</span><strong>' + scoreText(team.stage2_points) + '</strong></div>' +
+    '<div><span>比赛总分</span><strong>' + scoreText(team.final_total) + '</strong></div></div>' : "";
   document.getElementById("main-content").innerHTML =
     '<section class="player-card"><p class="eyebrow">选手端 · ' + escapeHtml(currentState.role_name) + '</p><h1>' + escapeHtml(name) +
     '</h1><p class="player-member">' + (team ? team.players.map(function (p) { return escapeHtml(p.name); }).join(" · ") : "") +
     '</p><div class="player-score"><span>前三环节累计分</span><strong>' + scoreText(total) +
     '</strong></div><div class="player-stage"><span class="status-tag">第 ' + state.current_phase + " / 5 环节</span><h2>" +
     escapeHtml(currentState.phase_name) + '</h2><p>当前状态：' + statusText(state.status) + "</p></div>" + action +
+    scoreBreakdown +
     '<div class="player-stages">' + phaseStrip(state) + "</div></section>";
   const buzz = document.getElementById("player-buzz");
   tickCountdown("player-countdown");
@@ -722,14 +803,20 @@ function renderJudge() {
   const canScore = state.current_phase === 5 && state.status === "running" && team;
   let body = "";
   if (canScore) {
+    const saved = currentState.my_judge_score;
+    const memberNames = team.players.map(function (p) { return escapeHtml(p.name); }).join("、");
+    const form = saved && saved.confirmed
+      ? '<div class="success-box">本队评分已确认并锁定。综合分：' + scoreText(saved.weighted) +
+        '<p>专业性 ' + scoreText(saved.professional) + ' · 规范性 ' + scoreText(saved.standard) +
+        ' · 沟通效果 ' + scoreText(saved.communication) + ' · 现场感染力 ' + scoreText(saved.stage_presence) + "</p></div>"
+      : '<form id="judge-form"><div class="score-entry-grid">' +
+        scoreInput("professional", "专业性 · 40%") +
+        scoreInput("standard", "规范性 · 20%") +
+        scoreInput("communication", "沟通效果 · 20%") +
+        scoreInput("stage_presence", "现场感染力 · 20%") +
+        '</div><p class="small-note">每项0至100分。系统按权重合成单名评委总分；确认后锁定，如需重新评分由裁判重赛。</p><div class="form-actions"><button class="button button-primary" type="submit">确认并提交评分</button></div></form>';
     body = '<section class="card"><div class="card-header"><div><h2>当前队伍</h2><p>请在队伍表演结束后提交评分。</p></div><span class="status-tag">第 ' + state.group_no + " / 12 队</span></div><div class=\"card-body\"><h1>" +
-      escapeHtml(team.name) + '</h1><p class="small-note">' + team.players.map(function (p) { return escapeHtml(p.name); }).join("、") +
-      '</p><form id="judge-form"><div class="score-entry-grid">' +
-      scoreInput("professional", "专业性 · 40%") +
-      scoreInput("standard", "规范性 · 20%") +
-      scoreInput("communication", "沟通效果 · 20%") +
-      scoreInput("stage_presence", "现场感染力 · 20%") +
-      '</div><p class="small-note">每项0至100分。系统按权重合成单名评委总分。</p><div class="form-actions"><button class="button button-primary" type="submit">确认并提交评分</button></div></form></div></section>';
+      escapeHtml(team.name) + '</h1><p class="small-note">' + memberNames + "</p>" + form + "</div></section>";
   } else {
     body = '<section class="card"><div class="card-header"><div><h2>评分状态</h2><p>第五环节开放时，页面会自动显示当前队伍。</p></div></div><div class="card-body"><div class="empty-state">当前不在第五环节评分时段。你仍可查看当前赛程和队伍成绩。</div>' +
       scoreTable(currentState.teams, state.current_phase) + "</div></section>";
@@ -760,11 +847,15 @@ function scoreInput(id, label) {
 function renderProjection() {
   const data = currentState;
   const state = data.state;
+  const flowDetail = state.current_phase === 2
+    ? "第 " + state.group_no + " / " + state.group_count + " 组 · 抢答第 " + Math.min(state.current_question_no, 10) + " / 10 题 · " + statusText(state.status)
+    : "第 " + state.group_no + " / " + state.group_count + " 组 · " + statusText(state.status);
   document.getElementById("main-content").innerHTML =
     '<section class="projection-view"><header class="projection-header"><div><p class="eyebrow">SOUTHWEST REGIONAL COMPETITION</p><h1>' +
-    escapeHtml(data.phase_name) + '</h1><p>第 ' + state.group_no + " / " + state.group_count + " 组 · " +
-    statusText(state.status) + '</p></div><div class="projection-meta"><span class="projection-score">' + data.total_teams +
+    escapeHtml(data.phase_name) + '</h1><p>' + escapeHtml(flowDetail) +
+    '</p></div><div class="projection-meta"><span class="projection-score">' + data.total_teams +
     " 支仍参赛队伍</span><span id=\"projection-countdown\" class=\"countdown-large\"></span></div></header>" +
+    '<div class="projection-progress">' + phaseStrip(state) + "</div>" +
     (data.buzz_winner ? '<div class="projection-winner"><strong>抢答成功</strong><span>' +
       escapeHtml(data.buzz_winner.team_name) + " · " + escapeHtml(data.buzz_winner.player_name) + "</span></div>" : "") +
     '<div id="projection-question" class="projection-question"></div><div class="projection-body">' +
@@ -772,21 +863,43 @@ function renderProjection() {
   tickCountdown("projection-countdown");
 }
 
-async function bindQuickOperations() {
-  const form = document.getElementById("adjust-form");
-  if (form) return;
-  const menuQuestions = document.querySelector("[data-menu='questions']");
-  if (menuQuestions) return;
-}
-
 function renderSystem() {
-  const content = '<section class="content-grid"><article class="card"><div class="card-header"><div><h2>创建账号</h2><p>开发者可创建裁判、评委、选手和投屏账号。</p></div></div><div class="card-body"><form id="account-form" class="form-grid"><div class="field"><label for="account-username">账号名</label><input id="account-username" class="input" minlength="3" maxlength="40" required></div><div class="field"><label for="account-password">初始密码</label><input id="account-password" class="input" type="password" minlength="8" required></div><div class="field full"><label for="account-role">角色</label><select id="account-role" class="select"><option value="referee">裁判</option><option value="judge">评委</option><option value="player">选手</option><option value="projection">投屏</option></select></div><div id="account-player-field" class="field full is-hidden"><label for="account-player">关联选手</label><select id="account-player" class="select"></select></div><div class="full form-actions"><button class="button button-primary" type="submit">创建账号</button></div></form></div></article>';
+  const content =
+    '<section class="content-grid"><article class="card"><div class="card-header"><div><h2>创建账号</h2><p>开发者可创建裁判、评委、选手和投屏账号。</p></div></div><div class="card-body"><form id="account-form" class="form-grid"><div class="field"><label for="account-username">账号名</label><input id="account-username" class="input" minlength="3" maxlength="40" required></div><div class="field"><label for="account-password">初始密码</label><input id="account-password" class="input" type="password" minlength="8" required></div><div class="field full"><label for="account-role">角色</label><select id="account-role" class="select"><option value="referee">裁判</option><option value="judge">评委</option><option value="player">选手</option><option value="projection">投屏</option></select></div><div id="account-player-field" class="field full is-hidden"><label for="account-player">关联选手</label><select id="account-player" class="select"></select></div><div class="full form-actions"><button class="button button-primary" type="submit">创建账号</button></div></form><div class="toolbar section-spaced"><button id="provision-player-accounts" class="button button-secondary button-small" type="button">批量创建缺失的选手账号</button></div><div id="provision-result"></div></div></article>' +
+    '<article class="card"><div class="card-header"><div><h2>账号列表</h2><p>显示账号、角色和选手关联，不显示密码。</p></div></div><div id="account-list" class="card-body"><p class="small-note">正在读取账号…</p></div></article></section>' +
+    '<section class="card section-spaced"><div class="card-header"><div><h2>操作记录</h2><p>最近100条赛程和成绩操作。</p></div></div><div id="log-list" class="card-body"><p class="small-note">正在读取操作记录…</p></div></section>';
   document.getElementById("main-content").innerHTML = pageHeading("账号与操作记录", "本地开发测试账号与正式账号分别管理。", "") +
     '<section class="card"><div class="card-header"><div><h2>本地测试账号</h2><p>仅开发环境自动创建，正式部署不会使用这些默认账号。</p></div></div><div class="card-body"><div class="warning-box">测试密码统一为 demo123!。新标签页单独登录，登录令牌只保存在当前标签页 sessionStorage。</div><p class="small-note section-spaced">评委：judge01至judge30；选手：player001至player114；裁判：referee；投屏：screen。</p></div></section>' +
-    '<section class="card section-spaced"><div class="card-header"><div><h2>账号列表</h2><p>仅显示账号和角色，不显示密码。</p></div></div><div id="account-list" class="card-body"><p class="small-note">正在读取账号…</p></div></section>' +
-    content +
-    '</article><article class="card"><div class="card-header"><div><h2>操作记录</h2><p>最近100条赛程和成绩操作。</p></div></div><div id="log-list" class="card-body"><p class="small-note">正在读取操作记录…</p></div></article></section>';
+    content;
   loadSystemData();
+  document.getElementById("provision-player-accounts").addEventListener("click", async function () {
+    const button = this;
+    button.disabled = true;
+    button.textContent = "正在创建账号…";
+    try {
+      const result = await api("/api/accounts/provision-players", { method: "POST" });
+      if (!result.credentials.length) {
+        document.getElementById("provision-result").innerHTML = '<p class="small-note section-spaced">114名选手都已有账号，没有新增。</p>';
+      } else {
+        const csvEscape = function (value) { return '"' + String(value == null ? "" : value).replace(/"/g, '""') + '"'; };
+        const header = ["username", "password", "team_no", "team_name", "member_no", "player_name"];
+        const csv = [header].concat(result.credentials.map(function (item) {
+          return [item.username, item.password, item.team_no, item.team_name, item.member_no, item.player_name];
+        })).map(function (row) { return row.map(csvEscape).join(","); }).join("\r\n");
+        const url = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" }));
+        const rows = result.credentials.map(function (item) {
+          return "<tr><td>" + escapeHtml(item.username) + "</td><td>" + escapeHtml(item.password) + "</td><td>" +
+            escapeHtml(item.team_name) + " · " + item.member_no + " · " + escapeHtml(item.player_name) + "</td></tr>";
+        }).join("");
+        document.getElementById("provision-result").innerHTML = '<div class="success-box section-spaced">新建 ' + result.created +
+          ' 个选手账号。初始密码只在本次显示，请立即保存。</div><p class="section-spaced"><a class="button button-secondary button-small" href="' +
+          url + '" download="选手账号初始凭据.csv">下载账号凭据 CSV</a></p><div class="table-wrap"><table><thead><tr><th>账号</th><th>初始密码</th><th>选手</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+      }
+      await loadSystemData();
+      showToast("选手账号处理完成", "success");
+    } catch (error) { showToast(error.message, "error"); }
+    finally { button.disabled = false; button.textContent = "批量创建缺失的选手账号"; }
+  });
   const roleSelect = document.getElementById("account-role");
   roleSelect.addEventListener("change", async function () {
     const playerField = document.getElementById("account-player-field");
@@ -860,7 +973,13 @@ function bindGlobalEvents() {
 
 async function boot() {
   bindGlobalEvents();
-  if (!token) return showLogin();
+  if (!token) {
+    showLogin();
+    api("/api/config").then(function (config) {
+      document.getElementById("demo-access").classList.toggle("is-hidden", !config.demo_accounts);
+    }).catch(function () {});
+    return;
+  }
   try {
     const result = await api("/api/me");
     currentUser = result.user;

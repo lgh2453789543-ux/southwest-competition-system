@@ -39,6 +39,7 @@ ROLE_NAMES = {
     "developer": "开发者",
     "referee": "裁判",
     "player": "选手",
+    "player_test": "选手测试账号",
     "judge": "评委",
     "projection": "投屏",
 }
@@ -89,7 +90,8 @@ def init_db() -> None:
             );
             CREATE TABLE IF NOT EXISTS sessions(
                 token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-                expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+                expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+                selected_player_id INTEGER REFERENCES players(id)
             );
             CREATE TABLE IF NOT EXISTS event_state(
                 id INTEGER PRIMARY KEY CHECK(id=1), current_phase INTEGER NOT NULL DEFAULT 1,
@@ -163,6 +165,9 @@ def init_db() -> None:
         replay_columns = {row["name"] for row in con.execute("PRAGMA table_info(replay_backups)")}
         if "team_id" not in replay_columns:
             con.execute("ALTER TABLE replay_backups ADD COLUMN team_id INTEGER REFERENCES teams(id)")
+        session_columns = {row["name"] for row in con.execute("PRAGMA table_info(sessions)")}
+        if "selected_player_id" not in session_columns:
+            con.execute("ALTER TABLE sessions ADD COLUMN selected_player_id INTEGER REFERENCES players(id)")
         con.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS unique_player_login ON users(player_id) WHERE role='player' AND player_id IS NOT NULL"
         )
@@ -197,6 +202,13 @@ def init_db() -> None:
             con.executemany(
                 "INSERT INTO phase_participants(phase,team_id,group_no,order_no) VALUES(1,?,1,?)",
                 [(team_id, i) for i, team_id in enumerate(team_ids, 1)],
+            )
+        if APP_ENV != "production" and not con.execute(
+            "SELECT 1 FROM users WHERE username=?", ("选手测试账号",)
+        ).fetchone():
+            con.execute(
+                "INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                ("选手测试账号", password_hash("demo123!"), "player_test"),
             )
         if APP_ENV != "production" and con.execute(
             "SELECT COUNT(*) FROM questions WHERE phase=0"
@@ -241,8 +253,18 @@ def user_from_header(authorization: str | None) -> dict[str, Any]:
     token_hash = hashlib.sha256(authorization[7:].strip().encode()).hexdigest()
     with closing(connect()) as con:
         row = con.execute(
-            """SELECT u.id,u.username,u.role,u.team_id,u.player_id FROM sessions s
+            """SELECT u.id,u.username,u.role,
+                      CASE WHEN u.role='player_test' THEN p.id ELSE u.player_id END AS player_id,
+                      CASE WHEN u.role='player_test' THEN p.team_id ELSE u.team_id END AS team_id,
+                      s.selected_player_id,
+                      p.member_no AS selected_member_no,p.name AS selected_player_name,
+                      pu.username AS selected_player_username,pu.enabled AS selected_player_enabled,
+                      t.team_no AS selected_team_no,t.name AS selected_team_name
+               FROM sessions s
                JOIN users u ON u.id=s.user_id
+               LEFT JOIN players p ON p.id=s.selected_player_id
+               LEFT JOIN users pu ON pu.player_id=p.id AND pu.role='player'
+               LEFT JOIN teams t ON t.id=p.team_id
                WHERE s.token_hash=? AND s.expires_at>? AND u.enabled=1""",
             (token_hash, int(time.time())),
         ).fetchone()
@@ -254,6 +276,17 @@ def user_from_header(authorization: str | None) -> dict[str, Any]:
 def require_role(user: dict[str, Any], *roles: str) -> None:
     if user["role"] not in roles:
         raise HTTPException(403, "当前账号没有此操作权限")
+
+
+def player_context(user: dict[str, Any]) -> dict[str, Any]:
+    if user["role"] == "player_test":
+        if not user.get("player_id") or not user.get("team_id"):
+            raise HTTPException(409, "请先在页面顶部选择测试选手")
+        if user.get("selected_player_enabled") == 0:
+            raise HTTPException(409, "当前选手账号已停用，请切换其他测试选手")
+        return {**user, "role": "player"}
+    require_role(user, "player")
+    return user
 
 
 def log_action(con: sqlite3.Connection, user_id: int, action: str, details: str = "") -> None:
@@ -526,8 +559,8 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
                 key=lambda team: (-team["final_total"], team["team_no"]),
             )
             final_ranks = {team["id"]: rank for rank, team in enumerate(finalists, 1)}
-        if user["role"] == "player":
-            visible_ids = {user["team_id"]}
+        if user["role"] in ("player", "player_test"):
+            visible_ids = {user["team_id"]} if user.get("team_id") else set()
         elif user["role"] == "judge" and state["current_phase"] != 5:
             visible_ids = {team["id"] for team in all_teams}
         teams = [t for t in all_teams if t["id"] in visible_ids]
@@ -581,7 +614,7 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
                            for group_no, group_teams in sorted(draw_groups.items())],
             }
         player_group_no = player_group_position = player_order_no = None
-        if user["role"] == "player":
+        if user["role"] in ("player", "player_test") and user.get("team_id"):
             player_assignment = con.execute(
                 """SELECT group_no,order_no FROM phase_participants
                    WHERE phase=? AND team_id=?""",
@@ -646,7 +679,7 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
             ).fetchone()
             buzz_winner = dict(row) if row else None
         player_status = ""
-        if user["role"] == "player" and state["current_phase"] == 4 and user["team_id"] in direct_ids:
+        if user["role"] in ("player", "player_test") and state["current_phase"] == 4 and user.get("team_id") in direct_ids:
             player_status = "已直通第五环节，等待复活赛结束"
         return {
             "state": state, "phase_name": PHASE_NAMES[state["current_phase"]],
@@ -694,6 +727,73 @@ def login(payload: dict[str, Any]) -> dict[str, Any]:
 def me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     user = user_from_header(authorization)
     return {"user": user, "role_name": ROLE_NAMES[user["role"]]}
+
+
+@app.get("/api/player-test/roster")
+def player_test_roster(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "player_test")
+    with closing(connect()) as con:
+        players = [dict(row) for row in con.execute(
+            """SELECT p.id,p.team_id,t.team_no,t.name AS team_name,p.member_no,p.name,
+                      u.id AS user_id,u.username AS player_username,u.enabled
+               FROM users u JOIN players p ON p.id=u.player_id
+               JOIN teams t ON t.id=p.team_id
+               WHERE u.role='player'
+               ORDER BY t.team_no,p.member_no"""
+        )]
+    return {"players": players, "total": len(players)}
+
+
+@app.post("/api/player-test/select")
+def select_player_test_identity(
+    payload: dict[str, Any], authorization: str | None = Header(default=None)
+) -> dict[str, Any]:
+    user = user_from_header(authorization)
+    require_role(user, "player_test")
+    try:
+        player_id = int(payload.get("player_id", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "请选择有效选手")
+    with closing(connect()) as con:
+        player = con.execute(
+            """SELECT p.id,p.team_id,t.team_no,t.name AS team_name,p.member_no,p.name,
+                      u.id AS user_id,u.username AS player_username,u.enabled
+               FROM users u JOIN players p ON p.id=u.player_id
+               JOIN teams t ON t.id=p.team_id
+               WHERE u.role='player' AND p.id=?""",
+            (player_id,),
+        ).fetchone()
+        if not player:
+            raise HTTPException(404, "该选手尚未录入选手账号")
+        if not player["enabled"]:
+            raise HTTPException(409, "该选手账号已停用，不能切换测试身份")
+        token_hash = hashlib.sha256(authorization[7:].strip().encode()).hexdigest()
+        con.execute(
+            "UPDATE sessions SET selected_player_id=? WHERE token_hash=? AND user_id=?",
+            (player_id, token_hash, user["id"]),
+        )
+        log_action(
+            con, user["id"], "切换测试选手",
+            f"player_id={player_id}; team_id={player['team_id']}; member_no={player['member_no']}",
+        )
+        con.commit()
+    selected = dict(player)
+    return {
+        "user": {
+            **user,
+            "team_id": player["team_id"],
+            "player_id": player_id,
+            "selected_player_id": player_id,
+            "selected_member_no": player["member_no"],
+            "selected_player_name": player["name"],
+            "selected_player_username": player["player_username"],
+            "selected_player_enabled": player["enabled"],
+            "selected_team_no": player["team_no"],
+            "selected_team_name": player["team_name"],
+        },
+        "player": selected,
+    }
 
 
 @app.post("/api/logout")
@@ -1900,7 +2000,9 @@ def current_questions(authorization: str | None = Header(default=None)) -> dict[
     user = user_from_header(authorization)
     with closing(connect()) as con:
         state = read_state(con)
-        team_id = user["team_id"] if user["role"] == "player" else None
+        if user["role"] == "player_test" and not user.get("team_id"):
+            return {"questions": [], "current_question_no": state["current_question_no"]}
+        team_id = user["team_id"] if user["role"] in ("player", "player_test") else None
         query = """SELECT DISTINCT q.id,q.phase,q.prompt,q.answer,q.options,q.tier,a.slot_no
                    FROM question_assignments a JOIN questions q ON q.id=a.question_id
                    WHERE a.phase=? AND a.group_no=? AND a.attempt_no=? AND a.valid=1"""
@@ -1927,8 +2029,7 @@ def current_questions(authorization: str | None = Header(default=None)) -> dict[
 
 @app.post("/api/questions/select-tier")
 async def select_tier(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    user = user_from_header(authorization)
-    require_role(user, "player")
+    user = player_context(user_from_header(authorization))
     tier = int(payload.get("tier", 0))
     if tier not in (10, 20, 30):
         raise HTTPException(400, "请选择10、20或30分档")
@@ -2017,8 +2118,7 @@ async def start_buzzer(payload: dict[str, Any], authorization: str | None = Head
 
 @app.post("/api/buzzer/press")
 async def buzz(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    user = user_from_header(authorization)
-    require_role(user, "player")
+    user = player_context(user_from_header(authorization))
     async with BUZZ_LOCK:  # ponytail: single-process lock; use shared coordination if deploying multiple workers.
         with closing(connect()) as con:
             state = read_state(con)

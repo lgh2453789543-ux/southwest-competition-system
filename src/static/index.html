@@ -15,7 +15,7 @@
       color: #172033;
     }
   </style>
-  <link id="app-styles" rel="stylesheet" href="/static/app.css">
+  <link id="app-styles" rel="stylesheet" href="/static/app.css?v=20261125-player-test">
 </head>
 <body>
   <main id="launch-help">
@@ -52,6 +52,7 @@
           <button class="demo-account" type="button" data-user="referee"><span class="avatar avatar-amber">裁</span><span><strong>裁判</strong><small>referee</small></span></button>
           <button class="demo-account" type="button" data-user="judge01"><span class="avatar avatar-purple">评</span><span><strong>评委</strong><small>judge01</small></span></button>
           <button class="demo-account" type="button" data-user="player001"><span class="avatar avatar-green">选</span><span><strong>选手</strong><small>player001</small></span></button>
+          <button class="demo-account" type="button" data-user="选手测试账号"><span class="avatar avatar-green">测</span><span><strong>选手测试</strong><small>114名选手</small></span></button>
           <button class="demo-account" type="button" data-user="screen"><span class="avatar avatar-slate">屏</span><span><strong>投屏</strong><small>screen</small></span></button>
         </div>
         <p class="session-note">登录状态仅保存在当前标签页。新开标签页会回到登录页；退出登录只清除此标签页。</p>
@@ -91,12 +92,18 @@
     <section class="workspace">
       <header class="topbar">
         <div class="breadcrumbs"><span>赛事控制</span><span class="crumb-separator">/</span><strong id="page-title">赛事总控台</strong></div>
-        <div class="topbar-actions"><span id="sync-status" class="sync-status"><span class="live-dot"></span>实时同步</span><span id="top-user-role" class="role-pill">裁判</span><button id="top-logout-button" class="button button-quiet button-small" type="button">退出</button></div>
+        <div class="topbar-actions">
+          <div id="player-test-switcher" class="player-test-switcher" hidden>
+            <label for="player-test-player"><strong>测试选手</strong><span id="player-test-count">114 个已录入账号</span></label>
+            <select id="player-test-player" class="select" aria-label="选择当前测试选手"><option value="">选择测试选手</option></select>
+          </div>
+          <span id="sync-status" class="sync-status"><span class="live-dot"></span>实时同步</span><span id="top-user-role" class="role-pill">裁判</span><button id="top-logout-button" class="button button-quiet button-small" type="button">退出</button>
+        </div>
       </header>
       <main id="main-content" class="main-content" tabindex="-1"></main>
     </section>
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v=20261125-player-test" defer></script>
 </body>
 </html>

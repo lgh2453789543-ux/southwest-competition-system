@@ -4,6 +4,7 @@ const ROLE_LABELS = {
   developer: "开发者",
   referee: "裁判",
   player: "选手",
+  player_test: "选手测试账号",
   judge: "评委",
   projection: "投屏"
 };
@@ -102,8 +103,10 @@ function showConsole() {
   document.getElementById("user-avatar").textContent = (ROLE_LABELS[user.role] || "账").slice(0, 1);
   const shell = document.getElementById("console-view");
   shell.classList.toggle("projection-mode", user.role === "projection");
-  shell.classList.toggle("player-mode", user.role === "player");
+  shell.classList.toggle("player-mode", user.role === "player" || user.role === "player_test");
+  shell.classList.toggle("player-test-mode", user.role === "player_test");
   shell.classList.toggle("judge-mode", user.role === "judge");
+  document.getElementById("player-test-switcher").hidden = user.role !== "player_test";
   renderMenu();
 }
 
@@ -117,6 +120,14 @@ async function login(username, password) {
   sessionStorage.setItem(SESSION_KEY, token);
   currentMenu = "overview";
   showConsole();
+  if (currentUser.role === "player_test") {
+    try {
+      await loadPlayerTestRoster();
+    } catch (error) {
+      clearCurrentSession();
+      throw error;
+    }
+  }
   await refreshState();
   connectSocket();
 }
@@ -152,6 +163,11 @@ function connectSocket() {
     if (message.type === "refresh") refreshState();
     if (message.type === "state") {
       currentState = message.payload;
+      if (currentUser && currentUser.role === "player_test" && currentState.user) {
+        currentUser = currentState.user;
+        const testPlayer = document.getElementById("player-test-player");
+        if (testPlayer) testPlayer.value = currentUser.selected_player_id ? String(currentUser.selected_player_id) : "";
+      }
       serverTimeOffsetMs = Number(currentState.server_time_ms || Date.now()) - Date.now();
       renderCurrentPage();
       loadCurrentQuestions();
@@ -173,11 +189,41 @@ function updateSyncStatus(connected) {
   status.lastChild.textContent = connected ? "实时同步" : "重新连接中";
 }
 
+async function loadPlayerTestRoster() {
+  const result = await api("/api/player-test/roster");
+  const select = document.getElementById("player-test-player");
+  const count = document.getElementById("player-test-count");
+  select.replaceChildren(new Option("选择测试选手", ""));
+  let currentGroup = null;
+  let currentTeamId = null;
+  result.players.forEach(function (player) {
+    if (Number(player.team_id) !== currentTeamId) {
+      currentTeamId = Number(player.team_id);
+      currentGroup = document.createElement("optgroup");
+      currentGroup.label = "队伍" + String(player.team_no).padStart(2, "0") + " · " + player.team_name;
+      select.appendChild(currentGroup);
+    }
+    const option = document.createElement("option");
+    option.value = String(player.id);
+    option.textContent = "成员" + player.member_no + " · " + player.name +
+      (player.player_username ? "（" + player.player_username + "）" : "") +
+      (player.enabled ? "" : " · 已停用");
+    option.disabled = !player.enabled;
+    currentGroup.appendChild(option);
+  });
+  count.textContent = result.total + " 个已录入账号";
+  select.value = currentUser && currentUser.selected_player_id ? String(currentUser.selected_player_id) : "";
+}
+
 async function refreshState() {
   if (!token) return;
   try {
     const requestStartedAt = Date.now();
     currentState = await api("/api/state");
+    if (currentUser.role === "player_test" && currentState.user) {
+      currentUser = currentState.user;
+      document.getElementById("player-test-player").value = currentUser.selected_player_id ? String(currentUser.selected_player_id) : "";
+    }
     const requestFinishedAt = Date.now();
     serverTimeOffsetMs = Number(currentState.server_time_ms || requestFinishedAt) - (requestStartedAt + requestFinishedAt) / 2;
     renderCurrentPage();
@@ -236,7 +282,7 @@ function renderCurrentPage() {
     system: "账号与运行说明"
   };
   document.getElementById("page-title").textContent = titleMap[currentMenu] || "赛事总控台";
-  if (currentUser.role === "player") return renderPlayer();
+  if (currentUser.role === "player" || currentUser.role === "player_test") return renderPlayer();
   if (currentUser.role === "judge") return renderJudge();
   if (currentUser.role === "projection" || currentMenu === "projection") return renderProjection();
   if (currentMenu === "schedule") return renderSchedule();
@@ -916,7 +962,7 @@ async function loadQuestionBank() {
     const tiers = [10, 20, 30];
     const tabs = tiers.map(function (tier) {
       const tierCount = questions.filter(function (question) { return Number(question.tier) === tier; }).length;
-      return '<button class="question-tier-tab" type="button" aria-pressed="false" data-question-tier="' + tier + '"><strong>' +
+      return '<button class="button question-tier-tab" type="button" aria-pressed="false" data-question-tier="' + tier + '"><strong>' +
         tier + '分档</strong><span>' + tierCount + ' 道题</span></button>';
     }).join("");
     const unclassified = questions.filter(function (question) { return !tiers.includes(Number(question.tier)); });
@@ -991,15 +1037,24 @@ async function renderJudges() {
 }
 
 function renderPlayer() {
+  if (currentUser.role === "player_test" && !currentUser.player_id) {
+    document.getElementById("main-content").innerHTML =
+      '<section class="player-card player-test-empty"><p class="eyebrow">选手端 · 测试模式</p><h1>先选择一名测试选手</h1>' +
+      '<p>页面顶部可切换114名选手。选择后，这个标签页会以该选手身份进入当前比赛环节。</p></section>';
+    return;
+  }
   const team = currentState.teams[0];
   const state = currentState.state;
   const currentPlayer = team && (team.players || []).find(function (player) {
     return Number(player.id) === Number(currentUser.player_id);
   });
+  const isTestAccount = currentUser.role === "player_test";
   const currentAccountMarkup = currentPlayer
-    ? '<div class="player-current-account"><span>当前登录账号对应选手</span><strong>成员' +
+    ? '<div class="player-current-account"><span>' + (isTestAccount ? "当前模拟选手账号" : "当前登录账号对应选手") + '</span><strong>成员' +
       escapeHtml(currentPlayer.member_no) + " · " + escapeHtml(currentPlayer.name) +
-      '</strong><small>账号：' + escapeHtml(currentUser.username) + "</small></div>" : "";
+      '</strong><small>' + (isTestAccount
+        ? "模拟账号：" + escapeHtml(currentUser.selected_player_username || "未关联选手账号") + " · 测试入口：选手测试账号"
+        : "账号：" + escapeHtml(currentUser.username)) + "</small></div>" : "";
   const active = currentState.active_group_ids.includes(currentUser.team_id);
   const completedReplay = (currentState.completed_replay_team_ids || []).includes(Number(currentUser.team_id));
   const direct = state.current_phase === 4 && (currentState.qualified_direct_ids || []).includes(currentUser.team_id);
@@ -1430,6 +1485,27 @@ function bindGlobalEvents() {
   });
   document.getElementById("logout-button").addEventListener("click", logout);
   document.getElementById("top-logout-button").addEventListener("click", logout);
+  document.getElementById("player-test-player").addEventListener("change", async function (event) {
+    const select = event.currentTarget;
+    const playerId = Number(select.value);
+    if (!playerId) return;
+    select.disabled = true;
+    try {
+      const result = await api("/api/player-test/select", {
+        method: "POST",
+        body: JSON.stringify({ player_id: playerId })
+      });
+      currentUser = result.user;
+      await refreshState();
+      const player = result.player;
+      showToast("当前身份：队伍" + String(player.team_no).padStart(2, "0") + " · 成员" + player.member_no + " " + player.name, "success");
+    } catch (error) {
+      select.value = currentUser && currentUser.selected_player_id ? String(currentUser.selected_player_id) : "";
+      showToast(error.message, "error");
+    } finally {
+      select.disabled = false;
+    }
+  });
 }
 
 async function boot() {
@@ -1447,6 +1523,7 @@ async function boot() {
     const result = await api("/api/me");
     currentUser = result.user;
     showConsole();
+    if (currentUser.role === "player_test") await loadPlayerTestRoster();
     await refreshState();
     connectSocket();
   } catch (error) {

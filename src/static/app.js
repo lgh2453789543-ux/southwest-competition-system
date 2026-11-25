@@ -30,6 +30,7 @@ let currentMenu = "overview";
 let socket = null;
 let toastTimer = null;
 let serverTimeOffsetMs = 0;
+let selectedQuestionTier = 10;
 
 function escapeHtml(value) {
   return String(value == null ? "" : value).replace(/[&<>"']/g, function (char) {
@@ -308,11 +309,32 @@ function scoreTable(teams, phase, showHeader) {
   return '<div class="table-wrap"><table>' + header + '<tbody>' + teamRows(teams, phase) + "</tbody></table></div>";
 }
 
+function bindCompetitionReset() {
+  const resetButton = document.getElementById("competition-reset");
+  if (!resetButton) return;
+  resetButton.addEventListener("click", async function () {
+    if (!window.confirm("完全重置将清空所有环节进度、比赛成绩、分组、答题、评委评分和重赛记录；队伍名单、账号和题库会保留。确定继续吗？")) return;
+    if (window.prompt("为避免误触，请输入：完全重置比赛") !== "完全重置比赛") return;
+    resetButton.disabled = true;
+    try {
+      await api("/api/competition/reset", { method: "POST" });
+      await refreshState();
+      showToast("比赛已完全重置到第一环节", "success");
+    } catch (error) {
+      resetButton.disabled = false;
+      showToast(error.message, "error");
+    }
+  });
+}
+
 function renderOverview() {
   const data = currentState;
   const state = data.state;
   const isManager = ["developer", "referee"].includes(currentUser.role);
-  const controls = isManager ? phaseControls(state) : "";
+  const resetControl = currentUser.role === "developer"
+    ? '<button id="competition-reset" class="button button-danger" type="button" title="清除比赛数据并从第一环节重新开始">完全重置比赛</button>'
+    : "";
+  const controls = isManager ? phaseControls(state) + resetControl : "";
   const teams = data.teams;
   let html = pageHeading("赛事总控台", "查看当前赛程、环节状态和参赛队伍成绩。", controls);
   html += phaseStrip(state) + statusBanner(state);
@@ -327,6 +349,7 @@ function renderOverview() {
   html += '<aside class="ops-stack">' + renderQuickOperations(state) + "</aside></div>";
   document.getElementById("main-content").innerHTML = html;
   bindPhaseControls();
+  bindCompetitionReset();
 }
 
 function phaseControls(state) {
@@ -885,12 +908,38 @@ async function loadQuestionBank() {
       return;
     }
     const phaseNames = { 0: "通用", 2: "第二环节", 3: "第三环节", 4: "第四环节" };
-    const items = questions.map(function (question) {
+    const questionItems = function (items) { return items.map(function (question) {
       return "<li><strong>" + escapeHtml(question.prompt) + "</strong> <span class=\"status-tag\">" +
         escapeHtml(phaseNames[question.phase] || "题目") + (question.tier ? " · " + question.tier + "分档" : "") + "</span>" +
         questionOptionsHtml(question.options) + questionAnswerHtml(question) + "</li>";
+    }).join(""); };
+    const tiers = [10, 20, 30];
+    const tabs = tiers.map(function (tier) {
+      const tierCount = questions.filter(function (question) { return Number(question.tier) === tier; }).length;
+      return '<button class="question-tier-tab" type="button" aria-pressed="false" data-question-tier="' + tier + '"><strong>' +
+        tier + '分档</strong><span>' + tierCount + ' 道题</span></button>';
     }).join("");
-    container.innerHTML = '<details class="question-bank-details"><summary>展开查看全部 ' + questions.length + ' 道题目</summary><ol class="question-list">' + items + "</ol></details>";
+    const unclassified = questions.filter(function (question) { return !tiers.includes(Number(question.tier)); });
+    container.innerHTML = '<div class="question-tier-tabs" role="group" aria-label="按分档浏览题库">' + tabs +
+      '</div><div id="question-bank-tier-panel" class="question-bank-category-panel" aria-live="polite"></div>' +
+      (unclassified.length ? '<details class="question-bank-other"><summary>未分档题目 · ' + unclassified.length + ' 道</summary><ol class="question-list">' + questionItems(unclassified) + "</ol></details>" : "");
+    const panel = document.getElementById("question-bank-tier-panel");
+    const renderTier = function (tier) {
+      selectedQuestionTier = tier;
+      const tierQuestions = questions.filter(function (question) { return Number(question.tier) === tier; });
+      panel.innerHTML = tierQuestions.length
+        ? '<ol class="question-list">' + questionItems(tierQuestions) + "</ol>"
+        : '<div class="empty-state">这个分档暂时没有题目。</div>';
+      container.querySelectorAll("[data-question-tier]").forEach(function (button) {
+        const active = Number(button.dataset.questionTier) === tier;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    };
+    container.querySelectorAll("[data-question-tier]").forEach(function (button) {
+      button.addEventListener("click", function () { renderTier(Number(button.dataset.questionTier)); });
+    });
+    renderTier(tiers.includes(selectedQuestionTier) ? selectedQuestionTier : 10);
   } catch (error) {
     container.innerHTML = '<div class="warning-box">' + escapeHtml(error.message) + "</div>";
   }
@@ -1233,27 +1282,10 @@ function renderSystem() {
     '<article class="card"><div class="card-header"><div><h2>账号列表</h2><p>显示账号、角色和选手关联，不显示密码。</p></div></div><div id="account-list" class="card-body"><p class="small-note">正在读取账号…</p></div></article></section>' +
     playerAccountImport +
     '<section class="card section-spaced"><div class="card-header"><div><h2>操作记录</h2><p>最近100条赛程和成绩操作。</p></div></div><div id="log-list" class="card-body"><p class="small-note">正在读取操作记录…</p></div></section>';
-  const resetPanel = currentUser.role === "developer"
-    ? '<section class="card section-spaced"><div class="card-header"><div><h2>测试操作</h2><p>将比赛进度完整恢复到第一环节之前。</p></div></div><div class="card-body"><div class="warning-box">会清空本场成绩、阶段分、分组、答题记录、评委评分和重赛记录；保留队伍名单、账号和题库。</div><button id="competition-reset" class="button button-danger section-spaced" type="button">重新开始整场比赛</button></div></section>'
-    : "";
   document.getElementById("main-content").innerHTML = pageHeading("账号与操作记录", "本地开发测试账号与正式账号分别管理。", "") +
     '<section class="card"><div class="card-header"><div><h2>本地测试账号</h2><p>仅开发环境自动创建，正式部署不会使用这些默认账号。</p></div></div><div class="card-body"><div class="warning-box">测试密码统一为 demo123!。新标签页单独登录，登录令牌只保存在当前标签页 sessionStorage。</div><p class="small-note section-spaced">评委：judge01至judge30；选手：player001至player114；裁判：referee；投屏：screen。</p></div></section>' +
-    content + resetPanel;
+    content;
   loadSystemData();
-  const resetButton = document.getElementById("competition-reset");
-  if (resetButton) resetButton.addEventListener("click", async function () {
-    if (!window.confirm("重新开始会清空本场全部成绩、分组、答题、评委评分和重赛记录。队伍名单、账号和题库会保留。继续吗？")) return;
-    if (window.prompt("为避免误触，请输入：重置整场比赛") !== "重置整场比赛") return;
-    resetButton.disabled = true;
-    try {
-      await api("/api/competition/reset", { method: "POST" });
-      await refreshState();
-      showToast("比赛已重置到第一环节", "success");
-    } catch (error) {
-      resetButton.disabled = false;
-      showToast(error.message, "error");
-    }
-  });
   const templateButton = document.getElementById("player-account-template");
   templateButton.addEventListener("click", async function () {
     const button = this;

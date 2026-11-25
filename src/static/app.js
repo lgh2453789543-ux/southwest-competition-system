@@ -430,7 +430,8 @@ function phaseControls(state) {
 }
 
 function renderQuickOperations(state) {
-  let html = '<section class="card"><div class="card-header"><div><h2>裁判操作</h2><p>关键动作会记录操作人和时间</p></div></div><div class="card-body"><div class="ops-stack">';
+  const operationTitle = currentUser.role === "developer" ? "开发者与裁判操作" : "裁判操作";
+  let html = '<section class="card"><div class="card-header"><div><h2>' + operationTitle + '</h2><p>关键动作会记录操作人和时间</p></div></div><div class="card-body"><div class="ops-stack">';
   if (state.current_phase === 2 && state.status === "running") {
     html += '<div class="operation-box"><h3>抢答控制 · 第 ' + state.current_question_no + ' / 10 题</h3><p>倒计时结束前点击无效；同组仅第一位选手获得答题机会。</p><div id="active-question" class="question-display"></div><div class="toolbar"><button class="button button-primary" data-action="buzzer-start">开始3秒倒计时</button><span id="countdown" class="status-tag"></span></div>';
     if (state.buzz_winner_team_id) html += '<p class="success-box">抢答成功：' + escapeHtml(currentState.buzz_winner ? currentState.buzz_winner.team_name : "队伍") + " · " + escapeHtml(currentState.buzz_winner ? currentState.buzz_winner.player_name : "选手") + '。裁判判定后直接计入队伍总分。</p><div class="toolbar"><button class="button button-secondary" data-action="buzz-correct">回答正确 +10</button><button class="button button-danger" data-action="buzz-wrong">回答错误 −10</button></div>';
@@ -442,7 +443,7 @@ function renderQuickOperations(state) {
     html += '<div class="operation-box"><h3>录入第一环节个人分</h3>' +
       '<p id="phase1-progress-label" role="status">正在读取录分进度…</p>' +
       '<div class="progress-track"><div id="phase1-progress" class="progress-fill" style="width:0"></div></div>' +
-      '<p class="section-spaced">将慢养站导出的成绩逐个录入或批量导入。每队三人齐全后计算平均分。</p>' +
+      '<p class="section-spaced">可逐个录入或批量导入慢养站成绩；重复录入会覆盖对应选手个人分，队伍分按三人平均计算。</p>' +
       '<form id="phase1-form" class="inline-form">' +
       '<div class="field full"><label for="player-select">按队伍和成员序号选择选手</label><select id="player-select" class="select" required></select></div>' +
       '<div class="field"><label for="player-score">个人得分 / 100</label><input id="player-score" class="input" type="number" min="0" max="100" step="0.01" required></div>' +
@@ -474,6 +475,7 @@ function renderQuickOperations(state) {
       : "使用正数加分、负数扣分；填写原因后会保留操作记录。";
     html += '<div class="operation-box"><h3>' + adjustTitle + '</h3><p>' + adjustHint + '</p><form id="adjust-form" class="inline-form"><div class="field"><label>队伍</label><select id="adjust-team" class="select" required></select></div><div class="field"><label>分数变化</label><input id="adjust-value" class="input" type="number" step="0.01" required placeholder="例如 +1 或 -1"></div><div class="field full"><label>修正原因</label><input id="adjust-note" class="input" maxlength="300" required></div><button class="button button-secondary" type="submit">保存修正</button></form></div>';
   }
+  html += developerScoreOverrideBox(state);
   if (state.current_phase >= 2 && state.current_phase <= 5 && ["running", "pending_settlement", "settled"].includes(state.status)) {
     const groupOptions = Array.from({ length: state.group_no }, function (_, index) {
       const groupNo = index + 1;
@@ -497,6 +499,24 @@ function renderQuickOperations(state) {
   }
   html += "</div></div></section>";
   return html;
+}
+
+function developerScoreOverrideBox(state) {
+  if (currentUser.role !== "developer" || state.current_phase < 2 || state.current_phase > 5 ||
+      !["running", "pending_settlement", "settled"].includes(state.status)) return "";
+  const limits = {
+    2: { min: -100, max: 100, step: 10, hint: "设置为-100到100之间的10分倍数；后续抢答判分会继续累计。" },
+    3: { min: -30, max: 30, step: 10, hint: "直接设置本环节最终分，范围为-30到30的10分倍数；此后不能再录入本队的本题结果。" },
+    4: { min: 0, max: 12, step: 1, hint: "直接设置本环节最终正确题数，范围为0到12题；此后不能再录入本队的答题数。" },
+    5: { min: 0, max: 100, step: 0.01, hint: "直接设置第五环节最终分；原始评委打分保留，结算仍须30位评委确认。" }
+  }[state.current_phase];
+  return '<div class="operation-box"><h3>开发者强制录入 · 第' + state.current_phase + '环节</h3><p>' + limits.hint +
+    '操作人、目标分数和原因都会记入操作记录。</p><form id="force-score-form" class="inline-form">' +
+    '<div class="field"><label for="force-score-team">队伍</label><select id="force-score-team" class="select" required></select></div>' +
+    '<div class="field"><label for="force-score-value">设定后的环节分</label><input id="force-score-value" class="input" type="number" min="' +
+    limits.min + '" max="' + limits.max + '" step="' + limits.step + '" required></div>' +
+    '<div class="field full"><label for="force-score-note">强制录入原因</label><input id="force-score-note" class="input" maxlength="300" required></div>' +
+    '<button class="button button-danger" type="submit">强制录入成绩</button></form></div>';
 }
 
 function bindPhaseControls() {
@@ -652,6 +672,35 @@ function bindScoreForms() {
       } catch (error) { showToast(error.message, "error"); }
     });
   }
+  bindDeveloperForceScoreForm();
+}
+
+function bindDeveloperForceScoreForm() {
+  const forceScoreForm = document.getElementById("force-score-form");
+  if (forceScoreForm) {
+    populateAdjustmentTeamSelect("force-score-team");
+    forceScoreForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const teamSelect = document.getElementById("force-score-team");
+      const value = Number(document.getElementById("force-score-value").value);
+      const teamName = teamSelect.options[teamSelect.selectedIndex]?.text || "所选队伍";
+      if (!window.confirm("将" + teamName + "第" + currentState.state.current_phase + "环节成绩设为" + value + "，并保留操作记录。确定继续吗？")) return;
+      try {
+        await api("/api/scores/override", {
+          method: "POST",
+          body: JSON.stringify({
+            phase: currentState.state.current_phase,
+            team_id: Number(teamSelect.value),
+            value: value,
+            note: document.getElementById("force-score-note").value
+          })
+        });
+        forceScoreForm.reset();
+        await refreshState();
+        showToast("开发者强制录入已保存", "success");
+      } catch (error) { showToast(error.message, "error"); }
+    });
+  }
 }
 
 async function loadPlayersIntoSelect() {
@@ -723,8 +772,8 @@ function eligibleReplayTeam(teamId) {
   return groupNo > 0 && groupNo <= currentState.state.group_no ? team : null;
 }
 
-async function populateAdjustmentTeamSelect() {
-  const select = document.getElementById("adjust-team");
+async function populateAdjustmentTeamSelect(selectId) {
+  const select = document.getElementById(selectId || "adjust-team");
   if (!select || !currentState) return;
   try {
     const result = await api("/api/players");
@@ -783,12 +832,14 @@ function renderScores() {
     "</section>";
   html += '<section class="card"><div class="card-header"><div><h2>' + (finalSettled ? "比赛最终排名" : "当前环节成绩榜") + '</h2><p>' + escapeHtml(data.phase_name) + " · " + statusText(data.state.status) + "</p></div></div>" +
     scoreTable(data.teams, data.state.current_phase) + "</section>";
-  html += '<section class="card section-spaced"><div class="card-header"><div><h2>裁判分数修正</h2><p>修正会记录分数差值、操作人和原因。</p></div></div><div class="card-body"><form id="adjust-form" class="form-grid">' +
+  html += '<section class="card section-spaced"><div class="card-header"><div><h2>当前环节成绩修正</h2><p>修正会记录分数差值、操作人和原因；第一环节队伍成绩由成员个人分计算。</p></div></div><div class="card-body"><form id="adjust-form" class="form-grid">' +
     '<div class="field"><label for="adjust-team">队伍</label><select id="adjust-team" class="select" required></select></div>' +
-    '<div class="field"><label for="adjust-phase">环节</label><select id="adjust-phase" class="select"><option value="1">第一环节</option><option value="2">第二环节</option><option value="3">第三环节</option><option value="4">第四环节</option></select></div>' +
+    '<div class="field"><label for="adjust-phase">环节</label><select id="adjust-phase" class="select"><option value="' + data.state.current_phase + '">' + escapeHtml(data.phase_name) + ' · 当前</option></select></div>' +
     '<div class="field"><label for="adjust-value">分数调整值</label><input id="adjust-value" class="input" type="number" step="0.01" required placeholder="例如 2 或 -2"></div>' +
     '<div class="field"><label for="adjust-note">调整原因</label><input id="adjust-note" class="input" required maxlength="300" placeholder="填写裁判修正原因"></div>' +
     '<div class="full form-actions"><button class="button button-primary" type="submit">确认修正分数</button></div></form></div></section>';
+  const forceScoreBox = developerScoreOverrideBox(data.state);
+  if (forceScoreBox) html += '<section class="card section-spaced"><div class="card-header"><div><h2>开发者强制录入</h2><p>直接设定本环节目标成绩，保留原始记录并写入原因。</p></div></div><div class="card-body"><div class="ops-stack">' + forceScoreBox + '</div></div></section>';
   document.getElementById("main-content").innerHTML = html;
   const teamSelect = document.getElementById("adjust-team");
   teamSelect.innerHTML = data.teams.map(function (team) { return '<option value="' + team.id + '">' + escapeHtml(team.name) + "</option>"; }).join("");
@@ -808,6 +859,7 @@ function renderScores() {
       showToast("分数修正已记录", "success");
     } catch (error) { showToast(error.message, "error"); }
   });
+  bindDeveloperForceScoreForm();
 }
 
 async function renderTeams() {
@@ -816,22 +868,51 @@ async function renderTeams() {
     '<section class="card"><div class="card-header"><div><h2>选手名册</h2><p>正式名单导入后，测试账号会继续关联到对应队员。</p></div></div><div class="card-body"><p class="small-note">正在读取选手名单…</p></div></section>';
   try {
     const result = await api("/api/players");
-    const rows = result.players.map(function (player) {
-      return "<tr><td>" + player.team_no + "</td><td>" + escapeHtml(player.team_name) + "</td><td>" +
-        player.member_no + "</td><td>" + escapeHtml(player.name) + "</td><td>" + scoreText(player.phase1_score) + "</td></tr>";
+    const groupedPlayers = result.players.reduce(function (teams, player) {
+      const key = String(player.team_id);
+      if (!teams.has(key)) teams.set(key, { team_no: player.team_no, team_name: player.team_name, players: [] });
+      teams.get(key).players.push(player);
+      return teams;
+    }, new Map());
+    const rows = Array.from(groupedPlayers.values()).map(function (team) {
+      const teamLabel = "队伍" + String(team.team_no).padStart(2, "0");
+      const playerRows = team.players.map(function (player) {
+        const playerSearch = [player.member_no, player.name].join(" ").toLowerCase();
+        return '<tr class="roster-player-row" data-player-search="' + escapeHtml(playerSearch) + '"><td>' +
+          escapeHtml(player.member_no) + "</td><td>" + escapeHtml(player.name) + "</td><td>" +
+          scoreText(player.phase1_score) + "</td></tr>";
+      }).join("");
+      const teamSearch = [teamLabel, team.team_no, team.team_name].join(" ").toLowerCase();
+      return '<details class="roster-team" data-team-search="' + escapeHtml(teamSearch) + '"><summary><strong>' +
+        escapeHtml(teamLabel) + '</strong><span class="muted-tag">' + team.players.length +
+        '名选手</span></summary><div class="table-wrap roster-team-members"><table><thead><tr><th>成员序号</th>' +
+        '<th>选手姓名</th><th>第一环节个人分</th></tr></thead><tbody>' + playerRows +
+        "</tbody></table></div></details>";
     }).join("");
     const importForm = currentUser.role === "developer"
       ? '<section class="card section-spaced"><div class="card-header"><div><h2>导入正式名单</h2><p>表格列：队伍编号、队伍名称、成员序号、选手姓名；每队3人。</p></div><a class="button button-secondary" href="/api/roster/template" download>下载名单模板</a></div><div class="card-body"><form id="roster-form" class="inline-form"><div class="field full"><label for="roster-file">选择名单 CSV 文件</label><input id="roster-file" class="input" type="file" accept=\".csv,text/csv\" required></div><button class="button button-primary" type="submit">校验并导入114名选手</button></form><p class="small-note">导入前系统校验38队、每队3人和成员序号，不完整时整批拒绝。</p></div></section>'
       : "";
-    container.innerHTML = pageHeading("队伍与选手", "管理台账包含38支队伍和114名选手。", "") +
-      '<section class="card"><div class="card-header"><div><h2>选手名册</h2><p>当前为本地测试占位名单，正式参赛名单待导入。</p></div><span class="status-tag">' +
-      result.players.length + " 名选手</span></div><div class=\"card-body\"><div class=\"search-row\"><input id=\"team-search\" class=\"input\" placeholder=\"搜索队伍或选手\" aria-label=\"搜索队伍或选手\"></div><div class=\"table-wrap\"><table><thead><tr><th>队号</th><th>队伍</th><th>成员序号</th><th>选手姓名</th><th>第一环节个人分</th></tr></thead><tbody id=\"player-rows\">" +
-      rows + "</tbody></table></div></div></section>" + importForm;
+    container.innerHTML = pageHeading("队伍与选手", "管理台账包含38支队伍和114名选手。", "") + importForm +
+      '<section class="card section-spaced"><div class="card-header"><div><h2>选手名册</h2><p>当前为本地测试占位名单，正式参赛名单待导入。</p></div><span class="status-tag">' +
+      result.players.length + " 名选手</span></div><div class=\"card-body\"><div class=\"search-row\"><input id=\"team-search\" class=\"input\" placeholder=\"搜索队伍或选手\" aria-label=\"搜索队伍或选手\"></div><div id=\"roster-team-list\" class=\"roster-team-list\">" +
+      rows + '</div><p id="team-search-empty" class="empty-state" hidden>没有找到匹配的队伍或选手。</p></div></section>';
     document.getElementById("team-search").addEventListener("input", function () {
       const query = this.value.trim().toLowerCase();
-      document.querySelectorAll("#player-rows tr").forEach(function (row) {
-        row.hidden = !row.textContent.toLowerCase().includes(query);
+      let visibleTeams = 0;
+      document.querySelectorAll("#roster-team-list .roster-team").forEach(function (team) {
+        const teamMatches = team.dataset.teamSearch.includes(query);
+        const players = team.querySelectorAll(".roster-player-row");
+        const matchingPlayer = Array.from(players).some(function (player) {
+          return player.dataset.playerSearch.includes(query);
+        });
+        team.hidden = query !== "" && !teamMatches && !matchingPlayer;
+        if (!team.hidden) visibleTeams += 1;
+        team.open = query !== "";
+        players.forEach(function (player) {
+          player.hidden = query !== "" && !teamMatches && !player.dataset.playerSearch.includes(query);
+        });
       });
+      document.getElementById("team-search-empty").hidden = visibleTeams !== 0;
     });
     const importFormElement = document.getElementById("roster-form");
     if (importFormElement) importFormElement.addEventListener("submit", async function (event) {

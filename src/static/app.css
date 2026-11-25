@@ -227,6 +227,18 @@ tbody tr:hover { background: #f8fafc; }
 .success-box { padding: 11px 12px; border: 1px solid #bbf7d0; border-radius: 7px; color: var(--green-800); background: #f0fdf4; font-size: 12px; line-height: 18px; }
 .search-row { display: flex; gap: 8px; margin: 12px 0; }
 .search-row input { max-width: 300px; }
+.roster-team-list { display: grid; gap: 8px; }
+.roster-team { overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.roster-team[open] { border-color: #bfdbfe; }
+.roster-team > summary { min-height: 48px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 14px; cursor: pointer; list-style: none; }
+.roster-team > summary::-webkit-details-marker { display: none; }
+.roster-team > summary::after { width: 8px; height: 8px; flex: 0 0 auto; content: ""; border-right: 2px solid #64748b; border-bottom: 2px solid #64748b; transform: rotate(45deg); transition: transform 160ms ease; }
+.roster-team[open] > summary::after { transform: rotate(225deg); }
+.roster-team > summary:hover { background: #f8fafc; }
+.roster-team > summary:focus-visible { outline: 3px solid #60a5fa; outline-offset: -3px; }
+.roster-team > summary strong { font-size: 13px; }
+.roster-team-members { padding: 0 12px 10px; }
+.roster-team-members td { white-space: normal; }
 .form-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
 .form-grid .full { grid-column: 1/-1; }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }

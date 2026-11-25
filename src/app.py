@@ -369,9 +369,22 @@ def score_snapshot(con: sqlite3.Connection) -> list[dict[str, Any]]:
         (row["phase"], row["team_id"]): float(row["value"])
         for row in con.execute(
             """SELECT phase,team_id,SUM(value) AS value FROM score_entries
-               WHERE phase IN (2,3,4) AND valid=1 GROUP BY phase,team_id"""
+               WHERE phase IN (2,3,4) AND kind!='override' AND valid=1 GROUP BY phase,team_id"""
         )
     }
+    phase_overrides: dict[tuple[int, int], sqlite3.Row] = {}
+    for row in con.execute(
+        """SELECT id,phase,team_id,value FROM score_entries
+           WHERE phase IN (2,3,4) AND kind='override' AND valid=1 ORDER BY id"""
+    ):
+        phase_overrides[(row["phase"], row["team_id"])] = row
+    for key, override in phase_overrides.items():
+        later_points = con.execute(
+            """SELECT COALESCE(SUM(value),0) FROM score_entries
+               WHERE phase=? AND team_id=? AND id>? AND kind!='override' AND valid=1""",
+            (override["phase"], override["team_id"], override["id"]),
+        ).fetchone()[0]
+        phase_points[key] = float(override["value"]) + float(later_points)
     judge_scores: dict[int, list[float]] = {}
     for row in con.execute(
         """SELECT team_id,weighted FROM judge_scores WHERE phase=5 AND valid=1 AND confirmed=1
@@ -383,6 +396,15 @@ def score_snapshot(con: sqlite3.Connection) -> list[dict[str, Any]]:
         for row in con.execute(
             """SELECT team_id,SUM(value) AS value FROM score_entries
                WHERE phase=5 AND kind='adjustment' AND valid=1 GROUP BY team_id"""
+        )
+    }
+    phase5_overrides = {
+        row["team_id"]: row
+        for row in con.execute(
+            """SELECT s.id,s.team_id,s.value FROM score_entries s
+               WHERE s.phase=5 AND s.kind='override' AND s.valid=1
+               AND s.id=(SELECT MAX(x.id) FROM score_entries x
+                         WHERE x.phase=5 AND x.team_id=s.team_id AND x.kind='override' AND x.valid=1)"""
         )
     }
     result: list[dict[str, Any]] = []
@@ -397,7 +419,15 @@ def score_snapshot(con: sqlite3.Connection) -> list[dict[str, Any]]:
         prelim = (phase1 or 0.0) + points[2] + points[3]
         judge_values = judge_scores.get(team_id, [])
         judge_average = round(sum(judge_values[6:-6]) / 18, 2) if len(judge_values) == 30 else None
-        if judge_average is not None:
+        judge_override = phase5_overrides.get(team_id)
+        if judge_override is not None:
+            later_adjustments = con.execute(
+                """SELECT COALESCE(SUM(value),0) FROM score_entries
+                   WHERE phase=5 AND team_id=? AND id>? AND kind='adjustment' AND valid=1""",
+                (team_id, judge_override["id"]),
+            ).fetchone()[0]
+            judge_average = round(float(judge_override["value"]) + float(later_adjustments), 2)
+        elif judge_average is not None:
             judge_average = round(judge_average + phase5_adjustments.get(team_id, 0.0), 2)
         result.append({
             "id": team_id, "team_no": team["team_no"], "name": team["name"],
@@ -1319,6 +1349,8 @@ async def enter_team_score(payload: dict[str, Any], authorization: str | None = 
     note = str(payload.get("note", ""))[:300]
     if phase not in (2, 3, 4):
         raise HTTPException(400, "该接口仅用于第二至第四环节")
+    if kind != ("score" if phase == 4 else "answer"):
+        raise HTTPException(400, "本环节成绩类型无效，请使用对应的计分流程")
     with closing(connect()) as con:
         state = read_state(con)
         if state["current_phase"] != phase or state["status"] != "running":
@@ -1349,7 +1381,7 @@ async def enter_team_score(payload: dict[str, Any], authorization: str | None = 
         if phase in (3, 4) and kind in ("answer", "score"):
             existing_score = con.execute(
                 """SELECT 1 FROM score_entries WHERE phase=? AND group_no=? AND attempt_no=?
-                   AND team_id=? AND kind=? AND valid=1 LIMIT 1""",
+                   AND team_id=? AND kind IN (?, 'override') AND valid=1 LIMIT 1""",
                 (phase, state["group_no"], state["attempt_no"], team_id, kind),
             ).fetchone()
             if existing_score:
@@ -1404,12 +1436,19 @@ async def adjust_score(payload: dict[str, Any], authorization: str | None = Head
             if len(judge_values) != 30:
                 raise HTTPException(409, "收齐该队30位评委评分后才能修正第五环节分数")
             average = sum(judge_values[6:-6]) / 18
+            override = con.execute(
+                """SELECT id,value FROM score_entries WHERE phase=5 AND team_id=?
+                   AND kind='override' AND valid=1 ORDER BY id DESC LIMIT 1""",
+                (team_id,),
+            ).fetchone()
+            base_score = float(override["value"]) if override else average
             previous_adjustment = con.execute(
                 """SELECT COALESCE(SUM(value),0) FROM score_entries
-                   WHERE phase=5 AND team_id=? AND kind='adjustment' AND valid=1""",
-                (team_id,),
+                   WHERE phase=5 AND team_id=? AND kind='adjustment' AND valid=1
+                   AND (? IS NULL OR id>?)""",
+                (team_id, override["id"] if override else None, override["id"] if override else None),
             ).fetchone()[0]
-            if not 0 <= average + previous_adjustment + value <= 100:
+            if not 0 <= base_score + previous_adjustment + value <= 100:
                 raise HTTPException(400, "修正后第五环节评委平均分须在0到100之间")
         con.execute(
             """INSERT INTO score_entries(phase,team_id,group_no,attempt_no,value,kind,note,created_by,created_at)
@@ -1417,6 +1456,57 @@ async def adjust_score(payload: dict[str, Any], authorization: str | None = Head
             (phase, team_id, group_no, attempt_no, value, note[:300], user["id"], int(time.time())),
         )
         log_action(con, user["id"], "修正队伍分数", f"phase={phase}; team_id={team_id}; delta={value}; {note}")
+        if state["status"] == "settled":
+            con.execute("UPDATE event_state SET status='pending_settlement' WHERE id=1")
+            if phase <= 4:
+                con.execute("DELETE FROM elimination_announcements WHERE phase=?", (phase,))
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/scores/override")
+async def override_team_score(payload: dict[str, Any], authorization: str | None = Header(default=None)) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer")
+    try:
+        phase = int(payload.get("phase", 0))
+        team_id = int(payload.get("team_id", 0))
+        value = float(payload.get("value", 0))
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, "环节、队伍和成绩须为有效数字")
+    note = str(payload.get("note", "")).strip()
+    if phase not in (2, 3, 4, 5) or not note or not math.isfinite(value):
+        raise HTTPException(400, "请选择环节、填写成绩和强制录入原因")
+    if phase == 2 and (not -100 <= value <= 100 or not math.isclose(value / 10, round(value / 10), abs_tol=1e-9)):
+        raise HTTPException(400, "第二环节强制成绩须为-100到100之间的10分倍数")
+    if phase == 3 and (not -30 <= value <= 30 or not math.isclose(value / 10, round(value / 10), abs_tol=1e-9)):
+        raise HTTPException(400, "第三环节强制成绩须为-30到30之间的10分倍数")
+    if phase == 4 and (not 0 <= value <= 12 or not value.is_integer()):
+        raise HTTPException(400, "第四环节强制成绩须为0到12之间的整数题数")
+    if phase == 5 and not 0 <= value <= 100:
+        raise HTTPException(400, "第五环节强制成绩须为0到100")
+    with closing(connect()) as con:
+        if not con.execute("SELECT 1 FROM teams WHERE id=?", (team_id,)).fetchone():
+            raise HTTPException(404, "未找到队伍")
+        state = read_state(con)
+        if state["current_phase"] != phase or state["status"] not in ("running", "pending_settlement", "settled"):
+            raise HTTPException(409, "只能在当前环节进行强制录分或结算复核")
+        membership = con.execute(
+            "SELECT group_no FROM phase_participants WHERE phase=? AND team_id=?", (phase, team_id)
+        ).fetchone()
+        if not membership:
+            raise HTTPException(400, "该队伍未参加当前环节")
+        group_no = int(membership["group_no"])
+        fallback_attempt = int(state["attempt_no"]) if group_no == state["group_no"] else active_attempt(con, phase, group_no)
+        attempt_no = active_team_attempt(con, phase, group_no, team_id, fallback_attempt)
+        con.execute(
+            """INSERT INTO score_entries(phase,team_id,group_no,attempt_no,value,kind,note,created_by,created_at)
+               VALUES(?,?,?,?,?,'override',?,?,?)""",
+            (phase, team_id, group_no, attempt_no, value, note[:300], user["id"], int(time.time())),
+        )
+        log_action(con, user["id"], "开发者强制录入环节成绩",
+                   f"phase={phase}; team_id={team_id}; score={value}; {note}")
         if state["status"] == "settled":
             con.execute("UPDATE event_state SET status='pending_settlement' WHERE id=1")
             if phase <= 4:

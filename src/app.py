@@ -734,6 +734,15 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
         player_status = ""
         if user["role"] in ("player", "player_test") and state["current_phase"] == 4 and user.get("team_id") in direct_ids:
             player_status = "已直通第五环节，等待复活赛结束"
+        my_phase1_score = None
+        if user["role"] in ("player", "player_test") and user.get("player_id"):
+            score_row = con.execute(
+                """SELECT value FROM score_entries WHERE phase=1 AND player_id=?
+                   AND kind='individual' AND valid=1 ORDER BY id DESC LIMIT 1""",
+                (user["player_id"],),
+            ).fetchone()
+            if score_row:
+                my_phase1_score = float(score_row["value"])
         return {
             "state": state, "phase_name": PHASE_NAMES[state["current_phase"]],
             "role_name": ROLE_NAMES[user["role"]], "user": user,
@@ -743,6 +752,7 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
             "completed_replay_team_ids": list(completed_replay_team_ids),
             "active_team": active_team, "phase_team_counts": phase_counts,
             "qualified_direct_ids": list(direct_ids), "player_status": player_status,
+            "my_phase1_score": my_phase1_score,
             "elimination_announced": elimination_announced, "eliminated_count": len(eliminated_ids),
             "phase_draw": phase_draw, "player_group_no": player_group_no,
             "player_group_position": player_group_position, "player_order_no": player_order_no,

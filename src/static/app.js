@@ -1163,6 +1163,10 @@ function renderPlayer() {
   }
   const name = team ? team.name : "未关联队伍";
   const total = team ? team.prelim_total : 0;
+  const personalPhase1Score = state.current_phase === 1 && currentPlayer
+    ? '<div class="player-score-individual" role="status" aria-live="polite" aria-atomic="true"><span>本人第一环节个人得分</span><strong>' +
+      (currentState.my_phase1_score == null ? "待录入" : scoreText(currentState.my_phase1_score)) + "</strong></div>"
+    : "";
   const scoreBreakdown = team ? '<div class="player-score-breakdown">' +
     '<div><span>第一环节</span><strong>' + scoreText(team.phase1) + '</strong></div>' +
     '<div><span>第二环节</span><strong>' + scoreText(team.phase2) + '</strong></div>' +
@@ -1177,7 +1181,7 @@ function renderPlayer() {
     '</h1>' + currentAccountMarkup + '<p class="player-member"><span>队伍成员：</span>' +
     (team ? team.players.map(function (p) { return "成员" + escapeHtml(p.member_no) + " · " + escapeHtml(p.name); }).join("　") : "") +
     '</p><div class="player-score"><span>前三环节累计分</span><strong>' + scoreText(total) +
-    '</strong></div><div class="player-stage"><span class="status-tag">第 ' + state.current_phase + " / 5 环节</span><h2>" +
+    '</strong></div>' + personalPhase1Score + '<div class="player-stage"><span class="status-tag">第 ' + state.current_phase + " / 5 环节</span><h2>" +
     escapeHtml(currentState.phase_name) + '</h2><p>当前状态：' + statusText(state.status) + "</p></div>" + action +
     scoreBreakdown +
     '<div class="player-stages">' + phaseStrip(state) + "</div></section>";

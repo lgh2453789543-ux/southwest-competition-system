@@ -308,6 +308,9 @@ tbody tr:hover { background: #f8fafc; }
 .player-score { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 26px 0 18px; padding: 18px 20px; border: 1px solid #bfdbfe; border-radius: 9px; background: var(--blue-50); }
 .player-score span { color: #475569; font-size: 13px; }
 .player-score strong { color: var(--blue-900); font-size: 30px; line-height: 36px; font-variant-numeric: tabular-nums; }
+.player-score-individual { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: -8px 0 18px; padding: 13px 20px; border: 1px solid #dbeafe; border-radius: 9px; background: #fff; }
+.player-score-individual span { color: #475569; font-size: 13px; }
+.player-score-individual strong { color: var(--blue-900); font-size: 22px; line-height: 28px; font-variant-numeric: tabular-nums; }
 .player-score-breakdown { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; margin: 12px 0 20px; }
 .player-score-breakdown > div { display: grid; gap: 4px; min-width: 0; padding: 11px 12px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; }
 .player-score-breakdown span { color: var(--muted); font-size: 11px; }

@@ -15,7 +15,7 @@
       color: #172033;
     }
   </style>
-  <link id="app-styles" rel="stylesheet" href="/static/app.css?v=20261125-player-test">
+  <link id="app-styles" rel="stylesheet" href="/static/app.css?v=20261125-ascii-credentials">
 </head>
 <body>
   <main id="launch-help">
@@ -36,9 +36,10 @@
       </div>
       <form id="login-form" class="login-form">
         <label for="username">账号</label>
-        <input id="username" name="username" autocomplete="username" required placeholder="输入赛事账号">
+        <input id="username" name="username" autocomplete="username" autocapitalize="off" spellcheck="false" pattern="[!-~]{3,40}" minlength="3" maxlength="40" title="账号使用3至40位英文、数字和符号，不支持中文或空格" required placeholder="输入英文账号">
         <label for="password">密码</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="输入密码">
+        <input id="password" name="password" type="password" autocomplete="current-password" pattern="[!-~]{8,128}" minlength="8" maxlength="128" title="密码使用8至128位英文、数字和符号，不支持中文或空格" required placeholder="输入英文密码和符号">
+        <p class="small-note credential-note">账号和密码仅支持英文、数字及符号，不能包含中文或空格。</p>
         <p id="login-error" class="form-error" role="alert"></p>
         <button class="button button-primary button-wide" type="submit">登录</button>
       </form>
@@ -52,7 +53,7 @@
           <button class="demo-account" type="button" data-user="referee"><span class="avatar avatar-amber">裁</span><span><strong>裁判</strong><small>referee</small></span></button>
           <button class="demo-account" type="button" data-user="judge01"><span class="avatar avatar-purple">评</span><span><strong>评委</strong><small>judge01</small></span></button>
           <button class="demo-account" type="button" data-user="player001"><span class="avatar avatar-green">选</span><span><strong>选手</strong><small>player001</small></span></button>
-          <button class="demo-account" type="button" data-user="选手测试账号"><span class="avatar avatar-green">测</span><span><strong>选手测试</strong><small>114名选手</small></span></button>
+          <button class="demo-account" type="button" data-user="player_test"><span class="avatar avatar-green">测</span><span><strong>选手测试</strong><small>player_test</small></span></button>
           <button class="demo-account" type="button" data-user="screen"><span class="avatar avatar-slate">屏</span><span><strong>投屏</strong><small>screen</small></span></button>
         </div>
         <p class="session-note">登录状态仅保存在当前标签页。新开标签页会回到登录页；退出登录只清除此标签页。</p>
@@ -104,6 +105,6 @@
     </section>
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261125-player-test" defer></script>
+  <script src="/static/app.js?v=20261125-ascii-credentials" defer></script>
 </body>
 </html>

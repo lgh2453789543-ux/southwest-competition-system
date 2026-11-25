@@ -1340,6 +1340,17 @@ function renderSystem() {
   document.getElementById("main-content").innerHTML = pageHeading("账号与操作记录", "本地开发测试账号与正式账号分别管理。", "") +
     '<section class="card"><div class="card-header"><div><h2>本地测试账号</h2><p>仅开发环境自动创建，正式部署不会使用这些默认账号。</p></div></div><div class="card-body"><div class="warning-box">测试密码统一为 demo123!。新标签页单独登录，登录令牌只保存在当前标签页 sessionStorage。</div><p class="small-note section-spaced">评委：judge01至judge30；选手：player001至player114；裁判：referee；投屏：screen。</p></div></section>' +
     content;
+  const accountUsernameInput = document.getElementById("account-username");
+  accountUsernameInput.pattern = "[!-~]{3,40}";
+  accountUsernameInput.title = "账号仅支持英文、数字和符号";
+  const accountPasswordInput = document.getElementById("account-password");
+  accountPasswordInput.pattern = "[!-~]{8,128}";
+  accountPasswordInput.maxLength = 128;
+  accountPasswordInput.title = "密码仅支持英文、数字和符号";
+  bindAsciiCredentialInput(accountUsernameInput);
+  bindAsciiCredentialInput(accountPasswordInput);
+  const playerAccountNote = document.querySelector("#player-account-import-form").parentElement.querySelector(".small-note");
+  playerAccountNote.textContent += "账号和密码只支持英文、数字及符号，不支持中文或空格。";
   loadSystemData();
   const templateButton = document.getElementById("player-account-template");
   templateButton.addEventListener("click", async function () {
@@ -1465,6 +1476,15 @@ async function loadSystemData() {
   } catch (error) { showToast(error.message, "error"); }
 }
 
+function bindAsciiCredentialInput(input) {
+  if (!input || input.dataset.asciiOnlyBound === "true") return;
+  input.dataset.asciiOnlyBound = "true";
+  input.addEventListener("input", function (event) {
+    const field = event.currentTarget;
+    field.value = field.value.replace(/[^\x21-\x7e]/g, "");
+  });
+}
+
 function bindGlobalEvents() {
   document.getElementById("login-form").addEventListener("submit", async function (event) {
     event.preventDefault();
@@ -1476,6 +1496,8 @@ function bindGlobalEvents() {
       errorNode.textContent = error.message;
     }
   });
+  bindAsciiCredentialInput(document.getElementById("username"));
+  bindAsciiCredentialInput(document.getElementById("password"));
   document.querySelectorAll("[data-user]").forEach(function (button) {
     button.addEventListener("click", function () {
       document.getElementById("username").value = button.dataset.user;

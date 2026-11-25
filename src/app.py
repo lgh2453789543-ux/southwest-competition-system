@@ -27,6 +27,7 @@ DB_PATH = DATA_DIR / "competition.sqlite3"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 SESSION_SECONDS = 12 * 60 * 60
+PLAYER_TEST_USERNAME = "player_test"
 PHASE_NAMES = {
     1: "第一环节 · 外部小程序答题",
     2: "第二环节 · 分组抢答",
@@ -69,6 +70,11 @@ def password_matches(password: str, encoded: str) -> bool:
         return hmac.compare_digest(digest.hex(), digest_hex)
     except (ValueError, TypeError):
         return False
+
+
+def is_supported_credential(value: str) -> bool:
+    """Accept printable ASCII only: English letters, digits, and symbols."""
+    return bool(value) and all("!" <= char <= "~" for char in value)
 
 
 def init_db() -> None:
@@ -203,12 +209,26 @@ def init_db() -> None:
                 "INSERT INTO phase_participants(phase,team_id,group_no,order_no) VALUES(1,?,1,?)",
                 [(team_id, i) for i, team_id in enumerate(team_ids, 1)],
             )
-        if APP_ENV != "production" and not con.execute(
-            "SELECT 1 FROM users WHERE username=?", ("选手测试账号",)
-        ).fetchone():
+        test_user = con.execute(
+            "SELECT id,username FROM users WHERE role='player_test' ORDER BY id LIMIT 1"
+        ).fetchone()
+        test_username_conflict = con.execute(
+            "SELECT id FROM users WHERE username=?", (PLAYER_TEST_USERNAME,)
+        ).fetchone()
+        if test_user:
+            if test_user["username"] != PLAYER_TEST_USERNAME:
+                if test_username_conflict and test_username_conflict["id"] != test_user["id"]:
+                    raise RuntimeError("player_test 账号名已被其他角色占用，无法迁移测试账号")
+                con.execute(
+                    "UPDATE users SET username=? WHERE id=?",
+                    (PLAYER_TEST_USERNAME, test_user["id"]),
+                )
+        elif APP_ENV != "production":
+            if test_username_conflict:
+                raise RuntimeError("player_test 账号名已被其他角色占用，无法创建测试账号")
             con.execute(
                 "INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
-                ("选手测试账号", password_hash("demo123!"), "player_test"),
+                (PLAYER_TEST_USERNAME, password_hash("demo123!"), "player_test"),
             )
         if APP_ENV != "production" and con.execute(
             "SELECT COUNT(*) FROM questions WHERE phase=0"
@@ -225,9 +245,12 @@ def init_db() -> None:
             )
         if APP_ENV == "production" and os.getenv("BOOTSTRAP_ADMIN_PASSWORD"):
             if con.execute("SELECT COUNT(*) FROM users WHERE role='developer'").fetchone()[0] == 0:
+                bootstrap_password = os.environ["BOOTSTRAP_ADMIN_PASSWORD"]
+                if not is_supported_credential(bootstrap_password):
+                    raise RuntimeError("BOOTSTRAP_ADMIN_PASSWORD 只能使用英文、数字和符号")
                 con.execute(
                     "INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
-                    ("admin", password_hash(os.environ["BOOTSTRAP_ADMIN_PASSWORD"]), "developer"),
+                    ("admin", password_hash(bootstrap_password), "developer"),
                 )
         con.commit()
 
@@ -704,6 +727,8 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
 def login(payload: dict[str, Any]) -> dict[str, Any]:
     username = str(payload.get("username", "")).strip()
     password = str(payload.get("password", ""))
+    if not is_supported_credential(username) or not is_supported_credential(password):
+        raise HTTPException(400, "账号和密码仅支持英文、数字和符号，不支持中文或空格")
     with closing(connect()) as con:
         row = con.execute(
             "SELECT id,username,password_hash,role,team_id,player_id FROM users WHERE username=? AND enabled=1",
@@ -900,8 +925,10 @@ def create_account(payload: dict[str, Any], authorization: str | None = Header(d
     username = str(payload.get("username", "")).strip()
     password = str(payload.get("password", ""))
     role = str(payload.get("role", ""))
-    if len(username) < 3 or len(username) > 40 or len(password) < 8:
-        raise HTTPException(400, "账号长度须为3至40位，密码至少8位")
+    if len(username) < 3 or len(username) > 40 or len(password) < 8 or len(password) > 128:
+        raise HTTPException(400, "账号须为3至40位，密码须为8至128位")
+    if not is_supported_credential(username) or not is_supported_credential(password):
+        raise HTTPException(400, "账号和密码仅支持英文、数字和符号，不支持中文或空格")
     if role not in ROLE_NAMES:
         raise HTTPException(400, "无效的账号角色")
     with closing(connect()) as con:
@@ -1032,6 +1059,8 @@ def import_player_accounts(payload: dict[str, Any], authorization: str | None = 
                 raise HTTPException(400, f"第{line}行成员账号长度须为3至40位")
             if not 8 <= len(password) <= 128:
                 raise HTTPException(400, f"第{line}行账号密码长度须为8至128位")
+            if not is_supported_credential(username) or not is_supported_credential(password):
+                raise HTTPException(400, f"第{line}行成员账号和密码只能使用英文、数字和符号")
             member_key = (team_name, member_no)
             username_key = username.casefold()
             if member_key in seen_members:

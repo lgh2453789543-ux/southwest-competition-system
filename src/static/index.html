@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8fafc">
+  <title>西南大区赛 · 赛事控制台</title>
+  <style>
+    [hidden] { display: none !important; }
+    #launch-help {
+      max-width: 36rem;
+      margin: 10vh auto;
+      padding: 1.5rem;
+      font: 16px/1.65 system-ui, sans-serif;
+      color: #172033;
+    }
+  </style>
+  <link id="app-styles" rel="stylesheet" href="/static/app.css?v=20261125-ascii-credentials">
+</head>
+<body>
+  <main id="launch-help">
+    <h1>打开赛事后台</h1>
+    <p>在项目目录双击 <strong>Start-Competition.cmd</strong>，服务启动后会自动打开后台。</p>
+    <p><a href="/">访问后台首页</a></p>
+  </main>
+  <main id="login-view" class="login-layout" hidden>
+    <section class="login-panel" aria-labelledby="login-title">
+      <a class="brand" href="/" aria-label="西南大区赛首页">
+        <span class="brand-mark" aria-hidden="true">SW</span>
+        <span><strong>西南大区赛</strong><small>赛事控制系统</small></span>
+      </a>
+      <div class="login-copy">
+        <p class="eyebrow">COMPETITION CONTROL</p>
+        <h1 id="login-title">登录赛事系统</h1>
+        <p>按账号角色进入对应工作页面。每个浏览器标签页独立登录，方便并行测试裁判、选手、评委和投屏端。</p>
+      </div>
+      <form id="login-form" class="login-form">
+        <label for="username">账号</label>
+        <input id="username" name="username" autocomplete="username" autocapitalize="off" spellcheck="false" pattern="[!-~]{3,40}" minlength="3" maxlength="40" title="账号使用3至40位英文、数字和符号，不支持中文或空格" required placeholder="输入英文账号">
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" pattern="[!-~]{8,128}" minlength="8" maxlength="128" title="密码使用8至128位英文、数字和符号，不支持中文或空格" required placeholder="输入英文密码和符号">
+        <p class="small-note credential-note">账号和密码仅支持英文、数字及符号，不能包含中文或空格。</p>
+        <p id="login-error" class="form-error" role="alert"></p>
+        <button class="button button-primary button-wide" type="submit">登录</button>
+      </form>
+      <section id="demo-access" class="demo-access is-hidden" aria-label="本地开发测试账号">
+        <div class="section-heading">
+          <div><h2>本地测试账号</h2><p>密码统一为 <code>demo123!</code></p></div>
+          <span class="environment-tag">开发环境</span>
+        </div>
+        <div class="demo-grid">
+          <button class="demo-account" type="button" data-user="admin"><span class="avatar avatar-blue">管</span><span><strong>开发者</strong><small>admin</small></span></button>
+          <button class="demo-account" type="button" data-user="referee"><span class="avatar avatar-amber">裁</span><span><strong>裁判</strong><small>referee</small></span></button>
+          <button class="demo-account" type="button" data-user="judge01"><span class="avatar avatar-purple">评</span><span><strong>评委</strong><small>judge01</small></span></button>
+          <button class="demo-account" type="button" data-user="player001"><span class="avatar avatar-green">选</span><span><strong>选手</strong><small>player001</small></span></button>
+          <button class="demo-account" type="button" data-user="player_test"><span class="avatar avatar-green">测</span><span><strong>选手测试</strong><small>player_test</small></span></button>
+          <button class="demo-account" type="button" data-user="screen"><span class="avatar avatar-slate">屏</span><span><strong>投屏</strong><small>screen</small></span></button>
+        </div>
+        <p class="session-note">登录状态仅保存在当前标签页。新开标签页会回到登录页；退出登录只清除此标签页。</p>
+      </section>
+    </section>
+    <aside class="login-aside" aria-label="赛事系统说明">
+      <div class="aside-topline"><span class="live-dot"></span>比赛进程同步</div>
+      <div class="aside-content">
+        <p class="eyebrow">ONE EVENT · FIVE ROUNDS</p>
+        <h2>赛程、计分与投屏<br>保持同步</h2>
+        <p>裁判和开发者控制比赛流程。选手、评委和投屏账号进入各自的专用界面。</p>
+        <div class="phase-preview">
+          <div class="phase-preview-title"><span>赛事流程</span><span>01 / 05</span></div>
+          <div class="phase-lines">
+            <span class="phase-line active"></span><span class="phase-line"></span><span class="phase-line"></span><span class="phase-line"></span><span class="phase-line"></span>
+          </div>
+          <strong>第一环节</strong><small>外部小程序答题 · 成绩录入</small>
+        </div>
+      </div>
+      <div class="aside-footer"><span>赛事控制系统</span><span>LOCAL NETWORK READY</span></div>
+    </aside>
+  </main>
+
+  <div id="console-view" class="app-shell" hidden>
+    <aside id="sidebar" class="sidebar">
+      <a class="brand brand-sidebar" href="/" aria-label="返回赛事总控台">
+        <span class="brand-mark" aria-hidden="true">SW</span>
+        <span><strong>西南大区赛</strong><small>赛事控制台</small></span>
+      </a>
+      <div class="event-chip"><span class="live-dot"></span><span><strong>赛事进行中</strong><small>38支队伍 · 114名选手</small></span></div>
+      <nav id="menu" class="menu" aria-label="后台菜单"></nav>
+      <div class="sidebar-bottom">
+        <div class="user-card"><span id="user-avatar" class="avatar avatar-blue">裁</span><span><strong id="user-name">裁判账号</strong><small id="user-role">裁判</small></span></div>
+        <button id="logout-button" class="logout-button" type="button">退出当前标签页</button>
+      </div>
+    </aside>
+    <section class="workspace">
+      <header class="topbar">
+        <div class="breadcrumbs"><span>赛事控制</span><span class="crumb-separator">/</span><strong id="page-title">赛事总控台</strong></div>
+        <div class="topbar-actions">
+          <div id="player-test-switcher" class="player-test-switcher" hidden>
+            <label for="player-test-player"><strong>测试选手</strong><span id="player-test-count">114 个已录入账号</span></label>
+            <select id="player-test-player" class="select" aria-label="选择当前测试选手"><option value="">选择测试选手</option></select>
+          </div>
+          <span id="sync-status" class="sync-status"><span class="live-dot"></span>实时同步</span><span id="top-user-role" class="role-pill">裁判</span><button id="top-logout-button" class="button button-quiet button-small" type="button">退出</button>
+        </div>
+      </header>
+      <main id="main-content" class="main-content" tabindex="-1"></main>
+    </section>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js?v=20261125-ascii-credentials" defer></script>
+</body>
+</html>

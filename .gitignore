@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.sqlite3
+*.db
+/data/local-run.*.log
+.tmp/
+.DS_Store
+Thumbs.db

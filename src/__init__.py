@@ -1,0 +1,1 @@
+"""Southwest regional competition backend."""

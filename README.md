@@ -1,4 +1,6 @@
-# 西南大区赛竞赛系统
+# -APP
+
+赛季系统 · 西南大区赛竞赛系统
 
 - 项目编号：project_036
 - 创建日期：2026-11-24
@@ -21,14 +23,12 @@
 
 支持 Windows、macOS 和 Linux，要求 Python 3.11 或更高版本。首次启动需要联网下载项目依赖；依赖安装在项目自己的 `.venv` 虚拟环境中，不会依赖或修改系统全局 Python 包。数据库也保存在各自项目目录下，首次运行会自动初始化开发测试数据。
 
-GitHub 中的 `main` 分支保留原有访客项目；本赛事系统位于 `codex/southwest-event-backend` 分支。获得仓库访问权限后，克隆该分支：
+完整项目位于 GitHub 的 `main` 分支，开发分支为 `codex/southwest-event-backend`。该仓库为私有仓库，获得访问权限后克隆：
 
 ```sh
-git clone --branch codex/southwest-event-backend --single-branch https://github.com/lgh2453789543-ux/-APP.git
+git clone https://github.com/lgh2453789543-ux/-APP.git
 cd ./-APP
 ```
-
-该仓库为私有仓库。仓库所有者需先在 GitHub 仓库设置中邀请协作者；获得访问权限后才能克隆。
 
 - Windows：双击 `Start-Competition.cmd`。脚本会创建 `.venv`、在首次运行或依赖清单变化时安装依赖，然后启动系统并打开浏览器。
 - macOS / Linux：在项目目录运行 `./Start-Competition.sh`。该脚本执行相同的虚拟环境和依赖准备流程。

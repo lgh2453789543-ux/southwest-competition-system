@@ -17,17 +17,25 @@
 - 环节结算、晋级、阶段分、重赛、成绩恢复、操作记录和实时投屏。
 - 每个浏览器标签页独立保存登录状态，刷新保留本标签页账号，新开标签页重新登录。
 
-## 开发环境启动
+## 克隆后启动
 
-本机已具备 Python 和项目依赖时，双击项目根目录的 `Start-Competition.cmd`。服务就绪后会在浏览器打开 `http://127.0.0.1:8000/`。使用期间请保持启动窗口打开。
+支持 Windows、macOS 和 Linux，要求 Python 3.11 或更高版本。首次启动需要联网下载项目依赖；依赖安装在项目自己的 `.venv` 虚拟环境中，不会依赖或修改系统全局 Python 包。数据库也保存在各自项目目录下，首次运行会自动初始化开发测试数据。
 
-新电脑建议使用 Python 3.11 或 3.13。在项目目录安装依赖后即可双击启动。
+GitHub 中的 `main` 分支保留原有访客项目；本赛事系统位于 `codex/southwest-event-backend` 分支。获得仓库访问权限后，克隆该分支：
 
-```powershell
-python -m pip install -r requirements.txt
+```sh
+git clone --branch codex/southwest-event-backend --single-branch https://github.com/lgh2453789543-ux/-APP.git
+cd ./-APP
 ```
 
-浏览器打开 `http://127.0.0.1:8000`。开发环境首次启动会创建测试数据和以下账号，密码均为 `demo123!`：
+该仓库为私有仓库。仓库所有者需先在 GitHub 仓库设置中邀请协作者；获得访问权限后才能克隆。
+
+- Windows：双击 `Start-Competition.cmd`。脚本会创建 `.venv`、在首次运行或依赖清单变化时安装依赖，然后启动系统并打开浏览器。
+- macOS / Linux：在项目目录运行 `./Start-Competition.sh`。该脚本执行相同的虚拟环境和依赖准备流程。
+
+默认本机地址为 `http://127.0.0.1:8000/`。启动期间保持终端窗口打开，按 `Ctrl+C` 停止服务。端口被占用时可运行 `Start-Competition.cmd --port 8001` 或 `./Start-Competition.sh --port 8001`。
+
+开发环境首次启动会创建测试数据和以下账号，密码均为 `demo123!`：
 
 - 开发者：`admin`
 - 裁判：`referee`
@@ -37,6 +45,10 @@ python -m pip install -r requirements.txt
 - 选手测试账号：`player_test`（登录后可在顶部切换114名选手）
 
 基础测试账号只在没有队伍数据的非生产环境首次启动时生成；选手测试账号会在非生产环境首次启动时补建。账号和密码只接受英文、数字和符号，不支持中文或空格。开发测试可在同一浏览器中开多个标签页，分别登录不同角色，选手测试身份也按当前标签页单独保存。
+
+每位开发者的 SQLite 数据库独立保存在自己的项目目录中，Git 会忽略数据库、虚拟环境和临时文件。请勿提交真实参赛数据、密码或数据库文件。修改 `requirements.txt` 后再次运行启动脚本会自动同步依赖。
+
+如需在局域网内让其他设备访问，可运行 `Start-Competition.cmd --host 0.0.0.0` 或 `./Start-Competition.sh --host 0.0.0.0`；其他设备使用运行电脑的局域网 IPv4 地址访问。Windows 需要允许专用网络访问 TCP 8000。此方式使用开发账号，仅供开发联调。
 
 ## 现场局域网启动
 

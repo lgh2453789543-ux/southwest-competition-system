@@ -112,6 +112,11 @@ def init_db() -> None:
                 phase INTEGER NOT NULL, team_id INTEGER NOT NULL REFERENCES teams(id),
                 group_no INTEGER NOT NULL, order_no INTEGER NOT NULL, PRIMARY KEY(phase,team_id)
             );
+            CREATE TABLE IF NOT EXISTS projection_focus(
+                id INTEGER PRIMARY KEY CHECK(id=1), phase INTEGER NOT NULL,
+                group_no INTEGER NOT NULL, attempt_no INTEGER NOT NULL,
+                team_id INTEGER NOT NULL REFERENCES teams(id), updated_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS elimination_announcements(
                 phase INTEGER PRIMARY KEY CHECK(phase BETWEEN 1 AND 4),
                 announced_at INTEGER NOT NULL
@@ -646,6 +651,8 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
             )
         }
         draw_phase = state["current_phase"] + 1 if state["status"] == "settled" and state["current_phase"] in (1, 2) else None
+        if state["current_phase"] == 2 and state["status"] == "not_started":
+            draw_phase = 2
         phase_draw = None
         if draw_phase:
             draw_rows = con.execute(
@@ -703,6 +710,16 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
             active_group_ids = set(group_team_ids(con, state["current_phase"], state["group_no"]))
             if not replay_row:
                 active_group_ids.difference_update(completed_replay_team_ids)
+        projection_focus_team = None
+        if state["current_phase"] in (3, 4) and state["status"] == "running":
+            focus_row = con.execute(
+                """SELECT f.team_id,t.team_no,t.name FROM projection_focus f
+                   JOIN teams t ON t.id=f.team_id
+                   WHERE f.id=1 AND f.phase=? AND f.group_no=? AND f.attempt_no=?""",
+                (state["current_phase"], state["group_no"], state["attempt_no"]),
+            ).fetchone()
+            if focus_row and int(focus_row["team_id"]) in active_group_ids:
+                projection_focus_team = dict(focus_row)
         active_team = None
         if state["current_phase"] == 5 and state["group_no"] <= 12:
             active_team = next((t for t in teams if t["id"] in active_group_ids), None)
@@ -726,7 +743,7 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
         buzz_winner = None
         if state.get("buzz_winner_player_id"):
             row = con.execute(
-                """SELECT p.name AS player_name,t.name AS team_name
+                """SELECT p.name AS player_name,t.name AS team_name,t.team_no
                    FROM players p JOIN teams t ON t.id=p.team_id WHERE p.id=?""",
                 (state["buzz_winner_player_id"],),
             ).fetchone()
@@ -750,7 +767,8 @@ def dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
             "phase_team_ids": phase_team_ids(con, state["current_phase"]),
             "phase_team_groups": phase_team_groups,
             "completed_replay_team_ids": list(completed_replay_team_ids),
-            "active_team": active_team, "phase_team_counts": phase_counts,
+            "active_team": active_team, "projection_focus_team": projection_focus_team,
+            "phase_team_counts": phase_counts,
             "qualified_direct_ids": list(direct_ids), "player_status": player_status,
             "my_phase1_score": my_phase1_score,
             "elimination_announced": elimination_announced, "eliminated_count": len(eliminated_ids),
@@ -1521,6 +1539,174 @@ async def override_team_score(payload: dict[str, Any], authorization: str | None
             con.execute("UPDATE event_state SET status='pending_settlement' WHERE id=1")
             if phase <= 4:
                 con.execute("DELETE FROM elimination_announcements WHERE phase=?", (phase,))
+        con.commit()
+    await broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/scores/override/import")
+async def import_override_scores(
+    payload: dict[str, Any], authorization: str | None = Header(default=None)
+) -> dict[str, int]:
+    user = user_from_header(authorization)
+    require_role(user, "developer")
+    try:
+        phase = int(payload.get("phase", 0))
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, "环节编号无效")
+    csv_text = payload.get("csv")
+    if phase not in (2, 3, 4, 5):
+        raise HTTPException(400, "成绩修正模板仅适用于第二至第五环节")
+    if not isinstance(csv_text, str) or not csv_text.strip() or len(csv_text) > 100_000:
+        raise HTTPException(400, "请选择一份有效的成绩 CSV 文件")
+
+    score_key = {2: "phase2", 3: "phase3", 4: "phase4", 5: "judge_average"}[phase]
+    with closing(connect()) as con:
+        state = read_state(con)
+        if state["current_phase"] != phase or state["status"] not in ("running", "pending_settlement", "settled"):
+            raise HTTPException(409, "只能修正当前环节的成绩")
+        current_scores = {
+            int(team["id"]): team[score_key]
+            for team in score_snapshot(con)
+        }
+        participants = {
+            int(row["team_no"]): {
+                "team_id": int(row["team_id"]), "name": row["name"],
+                "group_no": int(row["group_no"]),
+            }
+            for row in con.execute(
+                """SELECT t.id AS team_id,t.team_no,t.name,p.group_no
+                   FROM phase_participants p JOIN teams t ON t.id=p.team_id WHERE p.phase=?""",
+                (phase,),
+            )
+        }
+        updates: list[tuple[int, int, float, str]] = []
+        seen: set[int] = set()
+        skipped = 0
+        try:
+            reader = csv.DictReader(StringIO(csv_text.lstrip("\ufeff")), strict=True)
+            required = {"环节编号", "队伍编号", "队伍名称", "当前环节成绩", "设定后的环节分", "强制录入原因"}
+            header = reader.fieldnames or []
+            if len(set(header)) != len(header) or not required.issubset(header):
+                raise HTTPException(400, "表格列不完整，请使用当前环节下载的成绩模板")
+            for row in reader:
+                prefix = f"第 {reader.line_num} 行："
+                if None in row or any(value is None for value in row.values()):
+                    raise HTTPException(400, prefix + "列数与表头不符")
+                target_text = (row["设定后的环节分"] or "").strip()
+                if not target_text:
+                    skipped += 1
+                    continue
+                try:
+                    row_phase = int((row["环节编号"] or "").strip())
+                    team_no = int((row["队伍编号"] or "").strip())
+                    value = float(target_text)
+                except (ValueError, TypeError, OverflowError):
+                    raise HTTPException(400, prefix + "环节、队号和目标成绩须为有效数字")
+                if row_phase != phase:
+                    raise HTTPException(400, prefix + "模板所属环节与当前环节不一致")
+                if not math.isfinite(value):
+                    raise HTTPException(400, prefix + "目标成绩须为有限数字")
+                participant = participants.get(team_no)
+                if not participant:
+                    raise HTTPException(400, prefix + "队伍不属于当前环节")
+                team_id = participant["team_id"]
+                if team_id in seen:
+                    raise HTTPException(400, prefix + "同一队伍在文件中出现多次")
+                seen.add(team_id)
+                if (row["队伍名称"] or "").strip() != participant["name"]:
+                    raise HTTPException(400, prefix + "队伍名称与当前名单不一致")
+                baseline = current_scores.get(team_id)
+                baseline_text = (row["当前环节成绩"] or "").strip()
+                if baseline is None:
+                    if baseline_text:
+                        raise HTTPException(409, prefix + "当前成绩已变化，请重新下载模板")
+                else:
+                    try:
+                        template_baseline = float(baseline_text)
+                    except (ValueError, TypeError, OverflowError):
+                        raise HTTPException(409, prefix + "模板基准成绩无效，请重新下载模板")
+                    if not math.isfinite(template_baseline) or not math.isclose(
+                        template_baseline, float(baseline), abs_tol=1e-9
+                    ):
+                        raise HTTPException(409, prefix + "当前成绩已变化，请重新下载模板")
+                if math.isclose(value, float(baseline or 0), abs_tol=1e-9) and baseline is not None:
+                    skipped += 1
+                    continue
+                if phase == 2 and (not -100 <= value <= 100 or not math.isclose(value / 10, round(value / 10), abs_tol=1e-9)):
+                    raise HTTPException(400, prefix + "第二环节成绩须为-100到100之间的10分倍数")
+                if phase == 3 and (not -30 <= value <= 30 or not math.isclose(value / 10, round(value / 10), abs_tol=1e-9)):
+                    raise HTTPException(400, prefix + "第三环节成绩须为-30到30之间的10分倍数")
+                if phase == 4 and (not 0 <= value <= 12 or not value.is_integer()):
+                    raise HTTPException(400, prefix + "第四环节成绩须为0到12之间的整数题数")
+                if phase == 5 and not 0 <= value <= 100:
+                    raise HTTPException(400, prefix + "第五环节成绩须为0到100")
+                note = (row["强制录入原因"] or "").strip()
+                if not note or len(note) > 300:
+                    raise HTTPException(400, prefix + "请填写不超过300字的强制录入原因")
+                updates.append((team_id, participant["group_no"], value, note))
+        except csv.Error:
+            raise HTTPException(400, "成绩 CSV 格式有误，请使用本系统的模板")
+
+        if not updates:
+            raise HTTPException(400, "没有需要修正的目标成绩")
+        for team_id, group_no, value, note in updates:
+            fallback_attempt = (
+                int(state["attempt_no"]) if group_no == state["group_no"]
+                else active_attempt(con, phase, group_no)
+            )
+            attempt_no = active_team_attempt(con, phase, group_no, team_id, fallback_attempt)
+            con.execute(
+                """INSERT INTO score_entries(phase,team_id,group_no,attempt_no,value,kind,note,created_by,created_at)
+                   VALUES(?,?,?,?,?,'override',?,?,?)""",
+                (phase, team_id, group_no, attempt_no, value, note, user["id"], int(time.time())),
+            )
+            log_action(
+                con, user["id"], "开发者批量强制录入环节成绩",
+                f"phase={phase}; team_id={team_id}; score={value}; {note}",
+            )
+        if state["status"] == "settled":
+            con.execute("UPDATE event_state SET status='pending_settlement' WHERE id=1")
+            if phase <= 4:
+                con.execute("DELETE FROM elimination_announcements WHERE phase=?", (phase,))
+        con.commit()
+    await broadcast_state()
+    return {"updated": len(updates), "skipped": skipped}
+
+
+@app.post("/api/projection/focus-team")
+async def set_projection_focus_team(
+    payload: dict[str, Any], authorization: str | None = Header(default=None)
+) -> dict[str, bool]:
+    user = user_from_header(authorization)
+    require_role(user, "developer", "referee")
+    try:
+        team_id = int(payload.get("team_id", 0))
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, "请先选择一支队伍")
+    with closing(connect()) as con:
+        state = read_state(con)
+        phase = int(state["current_phase"])
+        if phase not in (3, 4) or state["status"] != "running":
+            raise HTTPException(409, "仅在第三或第四环节进行中时可更新投屏答题队伍")
+        membership = con.execute(
+            "SELECT group_no FROM phase_participants WHERE phase=? AND team_id=?", (phase, team_id)
+        ).fetchone()
+        if not membership or int(membership["group_no"]) != int(state["group_no"]):
+            raise HTTPException(400, "只能显示当前组的队伍")
+        replay = active_replay_for_group(con, phase, int(state["group_no"]))
+        if replay and replay["scope"] == "team" and int(replay["team_id"]) != team_id:
+            raise HTTPException(400, "当前为单队重赛，只能显示重赛队伍")
+        if not replay and team_id in completed_team_replays_for_group(con, phase, int(state["group_no"])):
+            raise HTTPException(400, "该队伍已完成单队重赛，不能设为当前答题队伍")
+        con.execute(
+            """INSERT INTO projection_focus(id,phase,group_no,attempt_no,team_id,updated_at)
+               VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+               phase=excluded.phase,group_no=excluded.group_no,attempt_no=excluded.attempt_no,
+               team_id=excluded.team_id,updated_at=excluded.updated_at""",
+            (phase, int(state["group_no"]), int(state["attempt_no"]), team_id, int(time.time())),
+        )
+        log_action(con, user["id"], "更新投屏当前答题队伍", f"phase={phase}; team_id={team_id}")
         con.commit()
     await broadcast_state()
     return {"ok": True}

@@ -461,6 +461,9 @@ function renderQuickOperations(state) {
   if (state.current_phase === 4 && state.status === "running") {
     html += '<div class="operation-box"><h3>复活赛计分</h3><p>单独记录12题答对题数，前两名复活；分数不加入前三环节累计。</p><form id="phase4-form" class="inline-form"><div class="field"><label>队伍</label><select id="score-team" class="select" required></select></div><div class="field"><label>答对题数 / 12</label><input id="revival-score" class="input" type="number" min="0" max="12" step="1" required></div><button class="button button-primary" type="submit">记录分数</button></form></div>';
   }
+  if (state.status === "running" && (state.current_phase === 3 || state.current_phase === 4)) {
+    html += '<button id="focus-score-team" class="button button-quiet section-spaced" type="button">显示当前答题队伍到投屏</button>';
+  }
   if (state.current_phase === 5 && state.status === "running" && currentState.active_team) {
     const team = currentState.active_team;
     const detail = currentState.judge_scoring_open
@@ -516,7 +519,13 @@ function developerScoreOverrideBox(state) {
     '<div class="field"><label for="force-score-value">设定后的环节分</label><input id="force-score-value" class="input" type="number" min="' +
     limits.min + '" max="' + limits.max + '" step="' + limits.step + '" required></div>' +
     '<div class="field full"><label for="force-score-note">强制录入原因</label><input id="force-score-note" class="input" maxlength="300" required></div>' +
-    '<button class="button button-danger" type="submit">强制录入成绩</button></form></div>';
+    '<button class="button button-danger" type="submit">强制录入成绩</button></form>' +
+    '<form id="phase-override-import-form" class="inline-form section-spaced">' +
+    '<div class="field full"><label for="phase-override-file">下载成绩模板，填写目标分和原因后导入 CSV</label>' +
+    '<input id="phase-override-file" class="input" type="file" accept=".csv,text/csv" required></div>' +
+    '<button id="phase-override-template" class="button button-quiet" type="button">下载成绩模板</button>' +
+    '<button class="button button-secondary" type="submit">导入并修正成绩</button></form>' +
+    '<p class="small-note section-spaced">模板包含当前成绩作为核对基准；填写“设定后的环节分”和原因后导入。未填写目标分的队伍会跳过，模板下载后成绩若发生变化，需重新下载。</p></div>';
 }
 
 function bindPhaseControls() {
@@ -651,6 +660,22 @@ function bindScoreForms() {
       } catch (error) { showToast(error.message, "error"); }
     });
   });
+  const focusButton = document.getElementById("focus-score-team");
+  if (focusButton) {
+    focusButton.addEventListener("click", async function () {
+      const teamId = Number(document.getElementById("score-team").value);
+      if (!teamId) return showToast("请先选择当前答题队伍", "error");
+      focusButton.disabled = true;
+      try {
+        await api("/api/projection/focus-team", {
+          method: "POST", body: JSON.stringify({ team_id: teamId })
+        });
+        await refreshState();
+        showToast("当前答题队伍已显示到投屏", "success");
+      } catch (error) { showToast(error.message, "error"); }
+      finally { focusButton.disabled = false; }
+    });
+  }
   const adjustForm = document.getElementById("adjust-form");
   if (adjustForm) {
     populateAdjustmentTeamSelect();
@@ -699,6 +724,30 @@ function bindDeveloperForceScoreForm() {
         await refreshState();
         showToast("开发者强制录入已保存", "success");
       } catch (error) { showToast(error.message, "error"); }
+    });
+  }
+  const importForm = document.getElementById("phase-override-import-form");
+  if (importForm) {
+    document.getElementById("phase-override-template").addEventListener("click", downloadPhaseOverrideCsv);
+    importForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const file = document.getElementById("phase-override-file").files[0];
+      if (!file) return;
+      if (file.size > 100000) return showToast("成绩 CSV 文件应小于100 KB", "error");
+      const button = importForm.querySelector("button[type=submit]");
+      button.disabled = true;
+      try {
+        const result = await api("/api/scores/override/import", {
+          method: "POST",
+          body: JSON.stringify({
+            phase: currentState.state.current_phase,
+            csv: await readCsvFileText(file)
+          })
+        });
+        await refreshState();
+        showToast("已修正 " + result.updated + " 支队伍，跳过 " + result.skipped + " 行", "success");
+      } catch (error) { showToast(error.message, "error"); }
+      finally { button.disabled = false; }
     });
   }
 }
@@ -752,6 +801,28 @@ function downloadPhase1Csv(players) {
   const link = document.createElement("a");
   link.href = url;
   link.download = "第一环节成绩模板.csv";
+  link.click();
+  window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+}
+
+function downloadPhaseOverrideCsv() {
+  const phase = Number(currentState.state.current_phase);
+  const scoreKey = { 2: "phase2", 3: "phase3", 4: "phase4", 5: "judge_average" }[phase];
+  const csvText = function (value) {
+    let text = String(value ?? "");
+    if (/^\s*[=+@-]/.test(text)) text = "'" + text;
+    return '"' + text.replaceAll('"', '""') + '"';
+  };
+  const rows = [["环节编号", "队伍编号", "队伍名称", "当前环节成绩", "设定后的环节分", "强制录入原因"].join(",")];
+  for (const team of currentState.teams || []) {
+    rows.push([
+      phase, team.team_no, csvText(team.name), team[scoreKey] ?? "", "", ""
+    ].join(","));
+  }
+  const url = URL.createObjectURL(new Blob(["\ufeff" + rows.join("\r\n")], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "第" + phase + "环节成绩修正模板.csv";
   link.click();
   window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
 }
@@ -1088,7 +1159,7 @@ async function loadCurrentQuestions() {
     }
     const items = result.questions.map(function (question) {
       return "<li><strong>" + escapeHtml(question.slot_no) + ".</strong> " + escapeHtml(question.prompt) +
-        (question.tier ? ' <span class=\"status-tag\">' + question.tier + "分档</span>" : "") +
+        (currentState.state.current_phase === 3 && question.tier ? ' <span class=\"status-tag\">' + question.tier + "分档</span>" : "") +
         questionOptionsHtml(question.options) + questionAnswerHtml(question) + "</li>";
     }).join("");
     targets.forEach(function (target) {
@@ -1306,11 +1377,13 @@ function bindProjectionGridLayoutEvents() {
 function projectionDrawMarkup(draw) {
   if (!draw || !draw.groups || !draw.groups.length) return "";
   const isOrder = draw.phase === 3;
+  let drawIndex = 0;
   const groupMarkup = draw.groups.map(function (group) {
     const teams = group.teams.map(function (team, index) {
+      const revealIndex = drawIndex++;
       const label = isOrder ? "上场序号 " + String(team.order_no).padStart(2, "0")
         : "入组顺位 " + String(team.group_position).padStart(2, "0");
-      return '<li class="projection-draw-team" style="--draw-index:' + index + '"><span>' + label +
+      return '<li class="projection-draw-team" style="--draw-index:' + revealIndex + ';animation-delay:' + Math.min(revealIndex * 24, 1500) + 'ms"><span>' + label +
         '</span><strong>' + escapeHtml(team.name) + "</strong></li>";
     }).join("");
     return '<article class="projection-draw-group"><header><strong>第 ' + group.group_no +
@@ -1331,6 +1404,16 @@ function renderProjection() {
     ? "第 " + state.group_no + " / " + state.group_count + " 组 · 抢答第 " + Math.min(state.current_question_no, 10) + " / 10 题 · " + statusText(state.status)
     : "第 " + state.group_no + " / " + state.group_count + " 组 · " + statusText(state.status);
   const drawMarkup = projectionDrawMarkup(data.phase_draw);
+  const liveAnswerMarkup = [2, 3, 4].includes(state.current_phase)
+    ? '<div class="projection-live-status"><div><span>当前答题组</span><strong>第 ' + state.group_no + ' 组</strong></div>' +
+      (state.current_phase === 2 ? '' : '<div><span>当前答题队伍</span><strong>' +
+        (data.projection_focus_team ? escapeHtml(data.projection_focus_team.name) : '待指定') + '</strong></div>') + '</div>' : '';
+  const performerMarkup = state.current_phase === 5 && data.active_team
+    ? '<div class="projection-active-team"><span>' +
+      (state.status === "running" ? (data.judge_scoring_open ? "当前评委评分队伍" : "正在表演") :
+        state.status === "not_started" ? "即将上台" : "当前上场队伍") +
+      '</span><strong>队伍 ' + String(data.active_team.team_no).padStart(2, "0") + ' · ' +
+      escapeHtml(data.active_team.name) + '</strong></div>' : '';
   const replayTeam = data.active_replay?.scope === "team"
     ? (data.teams || []).find(function (team) { return Number(team.id) === Number(data.active_replay.team_id); }) : null;
   const replayMarkup = replayTeam
@@ -1342,8 +1425,10 @@ function renderProjection() {
     '</p></div><div class="projection-meta"><span class="projection-score">' + data.total_teams +
     " 支队伍</span><span id=\"projection-countdown\" class=\"countdown-large\"></span></div></header>" +
     '<div class="projection-progress">' + phaseStrip(state) + "</div>" +
-    (data.buzz_winner ? '<div class="projection-winner"><strong>抢答成功</strong><span>' +
-      escapeHtml(data.buzz_winner.team_name) + " · " + escapeHtml(data.buzz_winner.player_name) + "</span></div>" : "") +
+    liveAnswerMarkup + performerMarkup +
+    (data.buzz_winner ? '<div class="projection-winner"><strong>抢答成功</strong><span>队伍 ' +
+      String(data.buzz_winner.team_no).padStart(2, "0") + " · " + escapeHtml(data.buzz_winner.team_name) + " · " +
+      escapeHtml(data.buzz_winner.player_name) + "</span></div>" : "") +
     replayMarkup +
     '<div id="projection-question" class="projection-question"></div><section class="projection-board"><header class="projection-board-header"><div><h2>实时队伍积分</h2><p>按当前成绩排序 · 淘汰队伍不显示</p></div><span>' +
     data.total_teams + " 支队伍</span></header><div class=\"projection-score-grid\">" + projectionTeamCards(data.teams, state.current_phase) +

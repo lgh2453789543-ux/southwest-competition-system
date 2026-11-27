@@ -513,6 +513,17 @@ function developerScoreOverrideBox(state) {
     4: { min: 0, max: 12, step: 1, hint: "直接设置本环节最终正确题数，范围为0到12题；此后不能再录入本队的答题数。" },
     5: { min: 0, max: 100, step: 0.01, hint: "直接设置第五环节最终分；原始评委打分保留，结算仍须30位评委确认。" }
   }[state.current_phase];
+  const scoreKey = { 2: "phase2", 3: "phase3", 4: "phase4", 5: "judge_average" }[state.current_phase];
+  const directRows = (currentState.teams || []).slice().sort(function (a, b) {
+    return Number(a.team_no) - Number(b.team_no);
+  }).map(function (team) {
+    const score = team[scoreKey];
+    return '<tr data-team-id="' + team.id + '"><td>队伍' + String(team.team_no).padStart(2, "0") +
+      ' · ' + escapeHtml(team.name) + '</td><td>' + (score == null ? '未录入' : scoreText(score)) +
+      '</td><td><input class="input" type="number" min="' + limits.min + '" max="' + limits.max +
+      '" step="' + limits.step + '" data-override-target aria-label="队伍' + team.team_no + '设定后的环节分"></td>' +
+      '<td><input class="input" type="text" maxlength="300" data-override-note aria-label="队伍' + team.team_no + '强制录入原因" placeholder="修正原因"></td></tr>';
+  }).join("");
   return '<div class="operation-box"><h3>开发者强制录入 · 第' + state.current_phase + '环节</h3><p>' + limits.hint +
     '操作人、目标分数和原因都会记入操作记录。</p><form id="force-score-form" class="inline-form">' +
     '<div class="field"><label for="force-score-team">队伍</label><select id="force-score-team" class="select" required></select></div>' +
@@ -520,6 +531,11 @@ function developerScoreOverrideBox(state) {
     limits.min + '" max="' + limits.max + '" step="' + limits.step + '" required></div>' +
     '<div class="field full"><label for="force-score-note">强制录入原因</label><input id="force-score-note" class="input" maxlength="300" required></div>' +
     '<button class="button button-danger" type="submit">强制录入成绩</button></form>' +
+    '<details class="direct-score-correction"><summary>直接在页面修改队伍成绩</summary>' +
+    '<p class="small-note">每队当前成绩已列出；只填写要修改队伍的目标分和原因，然后一次保存。</p>' +
+    '<form id="direct-score-override-form"><div class="table-wrap"><table class="direct-score-table"><thead><tr><th>队伍</th>' +
+    '<th>当前成绩</th><th>设定后的环节分</th><th>强制录入原因</th></tr></thead><tbody>' + directRows +
+    '</tbody></table></div><button class="button button-primary section-spaced" type="submit">保存页面中的成绩修正</button></form></details>' +
     '<form id="phase-override-import-form" class="inline-form section-spaced">' +
     '<div class="field full"><label for="phase-override-file">下载成绩模板，填写目标分和原因后导入 CSV</label>' +
     '<input id="phase-override-file" class="input" type="file" accept=".csv,text/csv" required></div>' +
@@ -724,6 +740,47 @@ function bindDeveloperForceScoreForm() {
         await refreshState();
         showToast("开发者强制录入已保存", "success");
       } catch (error) { showToast(error.message, "error"); }
+    });
+  }
+  const directForm = document.getElementById("direct-score-override-form");
+  if (directForm) {
+    directForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const phase = Number(currentState.state.current_phase);
+      const scoreKey = { 2: "phase2", 3: "phase3", 4: "phase4", 5: "judge_average" }[phase];
+      const csvCell = function (value) {
+        let text = String(value ?? "");
+        if (/^\s*[=+@-]/.test(text)) text = "'" + text;
+        return '"' + text.replaceAll('"', '""') + '"';
+      };
+      const rows = [["环节编号", "队伍编号", "队伍名称", "当前环节成绩", "设定后的环节分", "强制录入原因"].join(",")];
+      for (const row of directForm.querySelectorAll("tbody tr[data-team-id]")) {
+        const targetText = row.querySelector("[data-override-target]").value.trim();
+        if (!targetText) continue;
+        const team = (currentState.teams || []).find(function (item) {
+          return Number(item.id) === Number(row.dataset.teamId);
+        });
+        if (!team) continue;
+        const target = Number(targetText);
+        if (!Number.isFinite(target)) return showToast("目标成绩须为有效数字", "error");
+        const baseline = team[scoreKey];
+        if (baseline != null && Math.abs(target - Number(baseline)) < 1e-9) continue;
+        const note = row.querySelector("[data-override-note]").value.trim();
+        rows.push([
+          phase, team.team_no, csvCell(team.name), baseline ?? "", targetText, csvCell(note)
+        ].join(","));
+      }
+      if (rows.length === 1) return showToast("目标分与当前成绩相同或未填写，没有需要修正的内容", "error");
+      const button = directForm.querySelector("button[type=submit]");
+      button.disabled = true;
+      try {
+        const result = await api("/api/scores/override/import", {
+          method: "POST", body: JSON.stringify({ phase: phase, csv: rows.join("\r\n") })
+        });
+        await refreshState();
+        showToast("已修正 " + result.updated + " 支队伍", "success");
+      } catch (error) { showToast(error.message, "error"); }
+      finally { button.disabled = false; }
     });
   }
   const importForm = document.getElementById("phase-override-import-form");

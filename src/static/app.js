@@ -532,16 +532,16 @@ function developerScoreOverrideBox(state) {
     '<div class="field full"><label for="force-score-note">强制录入原因</label><input id="force-score-note" class="input" maxlength="300" required></div>' +
     '<button class="button button-danger" type="submit">强制录入成绩</button></form>' +
     '<details class="direct-score-correction"><summary>直接在页面修改队伍成绩</summary>' +
-    '<p class="small-note">每队当前成绩已列出；只填写要修改队伍的目标分和原因，然后一次保存。</p>' +
+    '<p class="small-note">每队当前成绩已列出；目标分会替换该队本环节成绩。修正原因可选，留空时系统会记为“CSV批量成绩修正”。</p>' +
     '<form id="direct-score-override-form"><div class="table-wrap"><table class="direct-score-table"><thead><tr><th>队伍</th>' +
-    '<th>当前成绩</th><th>设定后的环节分</th><th>强制录入原因</th></tr></thead><tbody>' + directRows +
+    '<th>当前成绩</th><th>设定后的环节分</th><th>强制录入原因（可选）</th></tr></thead><tbody>' + directRows +
     '</tbody></table></div><button class="button button-primary section-spaced" type="submit">保存页面中的成绩修正</button></form></details>' +
     '<form id="phase-override-import-form" class="inline-form section-spaced">' +
-    '<div class="field full"><label for="phase-override-file">下载成绩模板，填写目标分和原因后导入 CSV</label>' +
+    '<div class="field full"><label for="phase-override-file">下载成绩模板，填写目标分后导入 CSV（原因可选）</label>' +
     '<input id="phase-override-file" class="input" type="file" accept=".csv,text/csv" required></div>' +
     '<button id="phase-override-template" class="button button-quiet" type="button">下载成绩模板</button>' +
     '<button class="button button-secondary" type="submit">导入并修正成绩</button></form>' +
-    '<p class="small-note section-spaced">模板包含当前成绩作为核对基准；填写“设定后的环节分”和原因后导入。未填写目标分的队伍会跳过，模板下载后成绩若发生变化，需重新下载。</p></div>';
+    '<p class="small-note section-spaced">“设定后的环节分”会直接替换该队本环节成绩。未填写目标分的队伍会跳过；原因可不填，系统会记入默认原因。模板下载后成绩若发生变化，需重新下载。</p></div>';
 }
 
 function bindPhaseControls() {

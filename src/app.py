@@ -1642,20 +1642,29 @@ async def import_override_scores(
                 if phase == 5 and not 0 <= value <= 100:
                     raise HTTPException(400, prefix + "第五环节成绩须为0到100")
                 note = (row["强制录入原因"] or "").strip()
-                if not note or len(note) > 300:
-                    raise HTTPException(400, prefix + "请填写不超过300字的强制录入原因")
+                if len(note) > 300:
+                    raise HTTPException(400, prefix + "强制录入原因不能超过300字")
+                if not note:
+                    note = "CSV批量成绩修正"
                 updates.append((team_id, participant["group_no"], value, note))
         except csv.Error:
             raise HTTPException(400, "成绩 CSV 格式有误，请使用本系统的模板")
 
         if not updates:
             raise HTTPException(400, "没有需要修正的目标成绩")
+        prepared_updates: list[tuple[int, int, int, float, str]] = []
         for team_id, group_no, value, note in updates:
             fallback_attempt = (
                 int(state["attempt_no"]) if group_no == state["group_no"]
                 else active_attempt(con, phase, group_no)
             )
             attempt_no = active_team_attempt(con, phase, group_no, team_id, fallback_attempt)
+            prepared_updates.append((team_id, group_no, attempt_no, value, note))
+        for team_id, group_no, attempt_no, value, note in prepared_updates:
+            replaced_count = con.execute(
+                "UPDATE score_entries SET valid=0 WHERE phase=? AND team_id=? AND valid=1",
+                (phase, team_id),
+            ).rowcount
             con.execute(
                 """INSERT INTO score_entries(phase,team_id,group_no,attempt_no,value,kind,note,created_by,created_at)
                    VALUES(?,?,?,?,?,'override',?,?,?)""",
@@ -1663,7 +1672,7 @@ async def import_override_scores(
             )
             log_action(
                 con, user["id"], "开发者批量强制录入环节成绩",
-                f"phase={phase}; team_id={team_id}; score={value}; {note}",
+                f"phase={phase}; team_id={team_id}; score={value}; replaced_entries={replaced_count}; {note}",
             )
         if state["status"] == "settled":
             con.execute("UPDATE event_state SET status='pending_settlement' WHERE id=1")
@@ -1922,13 +1931,9 @@ def settle_phase(con: sqlite3.Connection, phase: int) -> None:
             ).fetchall()
             if len(rows) != 30:
                 raise HTTPException(409, "每支队伍都必须有30位评委确认后才能结算")
-            average = round(sum(float(r["weighted"]) for r in rows[6:-6]) / 18, 2)
-            adjustment = con.execute(
-                """SELECT COALESCE(SUM(value),0) FROM score_entries
-                   WHERE phase=5 AND team_id=? AND kind='adjustment' AND valid=1""",
-                (team_id,),
-            ).fetchone()[0]
-            average = round(average + float(adjustment), 2)
+            average = by_id[team_id]["judge_average"]
+            if average is None:
+                raise HTTPException(409, "第五环节成绩尚未生成")
             averages.append((team_id, average))
         averages.sort(key=lambda item: (-item[1], item[0]))
         for rank, (team_id, _) in enumerate(averages, 1):

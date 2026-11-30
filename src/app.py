@@ -1917,8 +1917,10 @@ def settle_phase(con: sqlite3.Connection, phase: int) -> None:
         revival = sorted((by_id[i] for i in revival_ids), key=lambda t: (-t["phase4"], t["team_no"]))[:2]
         finalists = direct + revival
         con.execute("UPDATE teams SET stage1_points=NULL")
-        for rank, team in enumerate(finalists, 1):
+        for rank, team in enumerate(direct, 1):
             con.execute("UPDATE teams SET stage1_points=? WHERE id=?", (51 - rank, team["id"]))
+        for team in revival:
+            con.execute("UPDATE teams SET stage1_points=? WHERE id=?", (40, team["id"]))
         random.shuffle(finalists)
         set_phase_participants(con, 5, finalists, 1)
     elif phase == 5:

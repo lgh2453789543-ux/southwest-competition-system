@@ -942,7 +942,7 @@ function renderSchedule() {
     Math.round(state.group_no / state.group_count * 100) + '%"></div></div></div>';
   html += '<div class="operation-box"><h3>结算闸门</h3><p>待裁判确认结算后，才生成晋级名单和阶段排名分。未结算时下一环节按钮不可用。</p></div>';
   html += "</div></div></article><article class=\"card\"><div class=\"card-header\"><div><h2>环节得分口径</h2><p>已确认的赛事规则</p></div></div><div class=\"card-body\">";
-  html += '<ul class="rule-list"><li>第一环节录入114名选手分数，队伍分为三人平均分。</li><li>第二环节抢答答对加10分，答错扣10分，直接计入队伍总分。</li><li>第三环节选择10、20或30分档，答错扣相应分数。</li><li>第四环节单独计分，复活赛前两名进入第五环节。</li><li>第一阶段名次分为50至39分；第五环节按评委平均分排名赋分。</li></ul>';
+  html += '<ul class="rule-list"><li>第一环节录入114名选手分数，队伍分为三人平均分。</li><li>第二环节抢答答对加10分，答错扣10分，直接计入队伍总分。</li><li>第三环节选择10、20或30分档，答错扣相应分数。</li><li>第四环节单独计分，复活赛前两名进入第五环节。</li><li>第一阶段前三环节前10名按50至41分赋分，复活赛晋级2队统一40分；第五环节按评委平均分排名赋分。</li></ul>';
   html += "</div></article></section>";
   document.getElementById("main-content").innerHTML = html;
   bindPhaseControls();
@@ -954,7 +954,7 @@ function renderScores() {
   let html = pageHeading("成绩与晋级", "环节原始分、阶段排名分和比赛总分分开记录。", "");
   html += '<section class="stat-grid">' +
     statCard("当前环节参赛队", String(data.total_teams), "不显示已淘汰队伍") +
-    statCard("第一阶段赋分", "50–39", "第一至第四环节结算后") +
+    statCard("第一阶段赋分", "50–41 / 40", "前10名按名次赋分，复活队统一40分") +
     statCard("第二阶段赋分", "50–28", "第五环节排名分") +
     statCard("总分口径", "阶段分相加", "第一阶段分 + 第二阶段分") +
     "</section>";

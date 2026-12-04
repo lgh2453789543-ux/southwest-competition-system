@@ -1,4 +1,4 @@
-# -APP
+# southwest-competition-system
 
 赛季系统
 
@@ -29,11 +29,11 @@
 
 支持 Windows、macOS 和 Linux，要求 Python 3.11 或更高版本。首次启动需要联网下载项目依赖；依赖安装在项目自己的 `.venv` 虚拟环境中，不会依赖或修改系统全局 Python 包。数据库也保存在各自项目目录下，首次运行会自动初始化开发测试数据。
 
-完整项目位于 GitHub 的 `main` 分支，开发分支为 `codex/southwest-event-backend`。该仓库为私有仓库，获得访问权限后克隆：
+完整项目位于 GitHub 的 `main` 分支，开发分支为 `codex/southwest-event-backend`。仓库已开源，克隆：
 
 ```sh
-git clone https://github.com/lgh2453789543-ux/-APP.git
-cd ./-APP
+git clone https://github.com/lgh2453789543-ux/southwest-competition-system.git
+cd ./southwest-competition-system
 ```
 
 - Windows：双击 `Start-Competition.cmd`。脚本会创建 `.venv`、在首次运行或依赖清单变化时安装依赖，然后启动系统并打开浏览器。
